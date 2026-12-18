@@ -14,7 +14,7 @@ import {
   splitCommandLine
 } from './mcpClient'
 import type { InboxSettings, McpSourceConfig, TicketsFile } from './protocol'
-import { extractFilePaths, scanOrcaNative } from './scanner'
+import { extractFilePaths, scanOrcaNative, SEARCH_DISABLED_MESSAGE } from './scanner'
 import { activateWithDeps, defaultSettings, parseBotListOutput, type WorkerDeps } from './worker'
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
@@ -33,7 +33,7 @@ function makeTestDeps(dir: string, overrides: Partial<WorkerDeps> = {}): WorkerD
     execOrca: async () => ({ stdout: '{}', stderr: '' }),
     openPath: async () => {},
     copyToClipboard: async () => {},
-    scanOrcaNative: async () => [],
+    scanOrcaNative: async () => ({ ok: true, candidates: [] }),
     scanMcp: async () => [],
     testMcp: async () => ({
       ok: true,
@@ -160,7 +160,27 @@ test('selectSessionTool and buildDefaultToolArgs auto-detect tool and required s
   })
 })
 
-test('scanOrcaNative scans bot chats and non-bot idle worktree sessions with filters', async () => {
+test('scanOrcaNative returns clear notice when orca search index-status is disabled', async () => {
+  const calls: string[][] = []
+  const execOrca: WorkerDeps['execOrca'] = async (args) => {
+    calls.push(args)
+    if (args[0] === 'search' && args.includes('--index-status')) {
+      return {
+        stdout: JSON.stringify({ ok: true, result: { enabled: false } }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected command: ${args.join(' ')}`)
+  }
+
+  const res = await scanOrcaNative(execOrca, defaultSettings())
+  assert.equal(res.ok, false)
+  assert.deepEqual(res.candidates, [])
+  assert.equal(res.message, SEARCH_DISABLED_MESSAGE)
+  assert.deepEqual(calls, [['search', '--index-status', '--json']])
+})
+
+test('scanOrcaNative queries orca search --json when enabled and normalizes hits', async () => {
   const nowMs = 1_700_000_000_000
   const fakeHome = '/home/tester'
   const settings: InboxSettings = {
@@ -170,96 +190,63 @@ test('scanOrcaNative scans bot chats and non-bot idle worktree sessions with fil
     excludeTitleKeywords: ['patrol', 'heartbeat']
   }
 
+  const calls: string[][] = []
   const execOrca: WorkerDeps['execOrca'] = async (args) => {
-    if (args[0] === 'bot' && args[1] === 'list') {
+    calls.push(args)
+    if (args[0] === 'search' && args.includes('--index-status')) {
       return {
-        stdout: JSON.stringify({
-          result: { bots: [{ name: 'BotAlpha', agent: 'claude' }] }
-        }),
+        stdout: JSON.stringify({ ok: true, result: { enabled: true } }),
         stderr: ''
       }
     }
-    if (args[0] === 'bot' && args[1] === 'chats') {
+    if (args[0] === 'search') {
       return {
         stdout: JSON.stringify({
+          ok: true,
           result: {
-            chats: [
+            hits: [
               {
-                id: 'c_match',
+                sessionId: 'sess-wt-1',
+                agent: 'claude',
                 title: '周报审阅',
-                lastActivityAt: nowMs - 30 * 60_000,
-                lastAsked: '请生成周报',
-                lastSaid: '已生成报告 ~/reports/weekly.md，请确认是否发送？',
-                closed: false
+                workspacePath: '/workspace/demo',
+                updatedAt: nowMs - 30 * 60_000,
+                snippet: '已生成报告 ~/reports/weekly.md，请确认是否发送？'
               },
               {
-                id: 'c_excluded',
+                sessionId: 'sess-ext-2',
+                agent: 'codex',
+                title: '全局架构确认',
+                updatedAt: nowMs - 25 * 60_000,
+                snippet: '文档已保存 /home/tester/docs/arch.md，是否继续？'
+              },
+              {
+                sessionId: 'sess-excluded',
+                agent: 'claude',
                 title: 'Daily Patrol Job',
-                lastActivityAt: nowMs - 40 * 60_000,
-                lastSaid: '是否继续？',
-                closed: false
+                updatedAt: nowMs - 40 * 60_000,
+                snippet: '是否继续？'
               },
               {
-                id: 'c_too_recent',
+                sessionId: 'sess-too-recent',
+                agent: 'claude',
                 title: '刚发的会话',
-                lastActivityAt: nowMs - 5 * 60_000,
-                lastSaid: '是否继续？',
-                closed: false
+                updatedAt: nowMs - 5 * 60_000,
+                snippet: '是否继续？'
               },
               {
-                id: 'c_too_old',
+                sessionId: 'sess-too-old',
+                agent: 'claude',
                 title: '三天前的会话',
-                lastActivityAt: nowMs - 72 * 3600_000,
-                lastSaid: '是否继续？',
-                closed: false
-              }
-            ]
-          }
-        }),
-        stderr: ''
-      }
-    }
-    if (args[0] === 'worktree' && args[1] === 'ps') {
-      return {
-        stdout: JSON.stringify({
-          result: {
-            worktrees: [
-              {
-                worktreeId: 'wt-bot-home',
-                repo: 'Bots',
-                path: '/home/tester/.orca/bots/alpha',
-                bot: 'BotAlpha',
-                botHome: true,
-                agents: [
-                  {
-                    orcaSessionId: 'skip-bot-agent',
-                    state: 'idle',
-                    updatedAt: nowMs - 30 * 60_000,
-                    lastAssistantMessage: '请确认？'
-                  }
-                ]
+                updatedAt: nowMs - 72 * 3600_000,
+                snippet: '是否继续？'
               },
               {
-                worktreeId: 'wt-demo',
-                repo: 'demo-repo',
-                path: '/workspace/demo',
-                displayName: 'feat/inbox',
-                agents: [
-                  {
-                    orcaSessionId: 'sess-idle-1',
-                    state: 'idle',
-                    taskTitle: '重构测试确认',
-                    updatedAt: nowMs - 25 * 60_000,
-                    lastAssistantMessage: '测试报告已保存 /home/tester/out/test.md，是否合并？'
-                  },
-                  {
-                    orcaSessionId: 'sess-working-2',
-                    state: 'working',
-                    taskTitle: '正在运行中',
-                    updatedAt: nowMs - 25 * 60_000,
-                    lastAssistantMessage: '是否继续？'
-                  }
-                ]
+                sessionId: 'sess-no-signal',
+                agent: 'claude',
+                title: '普通闲聊',
+                updatedAt: nowMs - 30 * 60_000,
+                snippet: '好的，明白了。'
               }
             ]
           }
@@ -270,21 +257,26 @@ test('scanOrcaNative scans bot chats and non-bot idle worktree sessions with fil
     return { stdout: '{}', stderr: '' }
   }
 
-  const candidates = await scanOrcaNative(execOrca, settings, nowMs, fakeHome)
-  assert.equal(candidates.length, 2)
+  const res = await scanOrcaNative(execOrca, settings, nowMs, fakeHome)
+  assert.equal(res.ok, true)
+  assert.equal(res.candidates.length, 2)
+  assert.equal(calls[1][0], 'search')
+  assert.ok(calls[1].includes('--sort'))
+  assert.ok(calls[1].includes('newest'))
 
-  const botCandidate = candidates.find((c) => c.key === 'bot_chat:BotAlpha:c_match')
-  assert.ok(botCandidate)
-  assert.equal(botCandidate?.source, 'bot_chat')
-  assert.equal(botCandidate?.reason, 'file_and_question')
-  assert.deepEqual(botCandidate?.files, ['~/reports/weekly.md'])
-  assert.equal(botCandidate?.silence_minutes, 30)
-
-  const wtCandidate = candidates.find((c) => c.key === 'worktree:wt-demo:sess-idle-1')
+  const wtCandidate = res.candidates.find((c) => c.key === 'orca_search:sess-wt-1')
   assert.ok(wtCandidate)
   assert.equal(wtCandidate?.source, 'worktree')
   assert.equal(wtCandidate?.workspace_path, '/workspace/demo')
-  assert.deepEqual(wtCandidate?.files, ['/home/tester/out/test.md'])
+  assert.equal(wtCandidate?.reason, 'file_and_question')
+  assert.deepEqual(wtCandidate?.files, ['~/reports/weekly.md'])
+  assert.equal(wtCandidate?.silence_minutes, 30)
+
+  const extCandidate = res.candidates.find((c) => c.key === 'orca_search:sess-ext-2')
+  assert.ok(extCandidate)
+  assert.equal(extCandidate?.source, 'external')
+  assert.equal(extCandidate?.workspace_path, null)
+  assert.deepEqual(extCandidate?.files, ['/home/tester/docs/arch.md'])
 })
 
 test('mcpClient STDIO auto-detects session tool, fills schema args, and normalizes sessions', async () => {
@@ -556,19 +548,23 @@ test('openFile opens existing file and falls back to parent directory when trunc
 test('getSettings, saveSettings, testMcp, and runScan work across native and mcp modes', async () => {
   await withTempDir(async (dir) => {
     const deps = makeTestDeps(dir, {
-      scanOrcaNative: async () => [
-        {
-          key: 'bot_chat:BotAlpha:n1',
-          source: 'bot_chat',
-          bot: 'BotAlpha',
-          chat_id: 'n1',
-          title: '原生工单',
-          summary: '原生扫描发现待处理项',
-          files: ['/workspace/demo/native.md'],
-          last_activity_at: 5000,
-          silence_minutes: 25
-        }
-      ],
+      scanOrcaNative: async () => ({
+        ok: true,
+        candidates: [
+          {
+            key: 'orca_search:n1',
+            source: 'worktree',
+            bot: null,
+            session_id: 'n1',
+            workspace_path: '/workspace/demo',
+            title: '原生工单',
+            summary: '原生扫描发现待处理项',
+            files: ['/workspace/demo/native.md'],
+            last_activity_at: 5000,
+            silence_minutes: 25
+          }
+        ]
+      }),
       scanMcp: async () => [
         {
           key: 'mcp:m1',
@@ -629,7 +625,7 @@ test('getSettings, saveSettings, testMcp, and runScan work across native and mcp
 
     const list = await worker.request('inbox.listTickets')
     assert.equal(list.tickets[0].key, 'mcp:m1')
-    assert.equal(list.tickets[1].key, 'bot_chat:BotAlpha:n1')
+    assert.equal(list.tickets[1].key, 'orca_search:n1')
     await worker.deactivate()
   })
 })
@@ -683,27 +679,31 @@ test('sendReply, updateStatus, and runScan deduplicate tickets and emit inbox.ch
       copyToClipboard: async (text) => {
         copied.push(text)
       },
-      scanOrcaNative: async () => [
-        {
-          key: 'bot_chat:BotAlpha:c1',
-          source: 'bot_chat',
-          bot: 'BotAlpha',
-          title: '日报待确认',
-          last_activity_at: 3000,
-          silence_minutes: 10
-        },
-        {
-          key: 'bot_chat:BotBeta:c2',
-          source: 'bot_chat',
-          bot: 'BotBeta',
-          chat_id: 'c2',
-          title: '新巡检工单',
-          summary: '请审阅新方案',
-          files: ['/workspace/demo/plan.md'],
-          last_activity_at: 4000,
-          silence_minutes: 22
-        }
-      ]
+      scanOrcaNative: async () => ({
+        ok: true,
+        candidates: [
+          {
+            key: 'bot_chat:BotAlpha:c1',
+            source: 'bot_chat',
+            bot: 'BotAlpha',
+            title: '日报待确认',
+            last_activity_at: 3000,
+            silence_minutes: 10
+          },
+          {
+            key: 'orca_search:c2',
+            source: 'worktree',
+            bot: null,
+            session_id: 'c2',
+            workspace_path: '/workspace/demo',
+            title: '新巡检工单',
+            summary: '请审阅新方案',
+            files: ['/workspace/demo/plan.md'],
+            last_activity_at: 4000,
+            silence_minutes: 22
+          }
+        ]
+      })
     })
 
     const worker = await mountWorker(
@@ -769,7 +769,7 @@ test('sendReply, updateStatus, and runScan deduplicate tickets and emit inbox.ch
     assert.equal(scanRes.total, 3)
 
     const finalList = await worker.request('inbox.listTickets')
-    assert.equal(finalList.tickets[0].key, 'bot_chat:BotBeta:c2')
+    assert.equal(finalList.tickets[0].key, 'orca_search:c2')
     const doneTicket = finalList.tickets.find((t) => t.key === 'bot_chat:BotAlpha:c1')
     assert.equal(doneTicket?.status, 'done')
     assert.ok(worker.posts.some((p) => p.event === 'inbox.changed'))

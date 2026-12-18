@@ -1,9 +1,18 @@
-// Built-in Orca native scanner: scans `orca bot list`, `orca bot chats`, and `orca worktree ps`
+// Built-in Orca native scanner: uses `orca search --index-status --json` and `orca search --json`
 // without any external scripts or hardcoded machine-specific paths.
 import os from 'node:os'
 import type { BotInfo, InboxSettings, InboxTicket, TicketReason } from './protocol'
 
 export type ExecOrcaFn = (args: string[]) => Promise<{ stdout: string; stderr: string }>
+
+export interface NativeScanResult {
+  ok: boolean
+  candidates: Partial<InboxTicket>[]
+  message?: string
+}
+
+export const SEARCH_DISABLED_MESSAGE =
+  'Orca 智能体会话搜索未开启，请在 Orca 设置 → 智能体会话搜索中开启「本地 Mac」，或切换为自定义 MCP 模式'
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -98,9 +107,14 @@ export function isExcludedTitle(title: string, keywords: string[]): boolean {
 }
 
 function normalizeTimestampMs(raw: unknown): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 0
-  // Convert seconds to milliseconds if needed
-  return raw < 1e12 ? raw * 1000 : raw
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? raw * 1000 : raw
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return 0
 }
 
 export function parseBotListOutput(stdout: string): BotInfo[] {
@@ -152,37 +166,33 @@ export function parseBotListOutput(stdout: string): BotInfo[] {
   return bots
 }
 
-interface RawBotChat {
+interface RawSearchHit {
+  sessionId?: string
+  session_id?: string
   id?: string
+  key?: string
+  agent?: string
+  agentType?: string
   title?: string | null
-  lastActivityAt?: number
-  lastAsked?: string | null
-  lastSaid?: string | null
-  closed?: boolean
-}
-
-interface RawWorktreeAgent {
-  paneKey?: string
-  orcaSessionId?: string
-  state?: string
-  taskTitle?: string | null
-  displayName?: string | null
+  sessionTitle?: string | null
   conversationName?: string | null
-  prompt?: string | null
+  workspacePath?: string | null
+  workspace_path?: string | null
+  path?: string | null
+  cwd?: string | null
+  projectPath?: string | null
+  updatedAt?: number | string | null
+  updated_at?: number | string | null
+  lastActivityAt?: number | string | null
+  last_activity_at?: number | string | null
+  timestamp?: number | string | null
+  snippet?: string | null
+  summary?: string | null
+  preview?: string | null
+  text?: string | null
+  matchedText?: string | null
   lastAssistantMessage?: string | null
-  stateStartedAt?: number
-  updatedAt?: number
-}
-
-interface RawWorktree {
-  worktreeId?: string
-  repo?: string
-  path?: string
-  bot?: string | null
-  botHome?: boolean
-  displayName?: string
-  lastActivityAt?: number
-  agents?: RawWorktreeAgent[]
+  files?: string[]
 }
 
 export async function scanOrcaNative(
@@ -190,157 +200,153 @@ export async function scanOrcaNative(
   settings: InboxSettings,
   nowMs: number = Date.now(),
   homeDir: string = os.homedir()
-): Promise<Partial<InboxTicket>[]> {
-  const candidatesByKey = new Map<string, Partial<InboxTicket>>()
-  const windowMs = Math.max(1, settings.activeWindowHours) * 3600 * 1000
-  const minSilence = Math.max(0, settings.silenceMinutes)
-
-  const upsertCandidate = (candidate: Partial<InboxTicket>) => {
-    if (!candidate.key) return
-    const prev = candidatesByKey.get(candidate.key)
-    if (!prev || (candidate.last_activity_at || 0) >= (prev.last_activity_at || 0)) {
-      candidatesByKey.set(candidate.key, candidate)
-    }
-  }
-
-  // 1. Fetch bots & scan each bot's chats
-  let bots: BotInfo[] = []
+): Promise<NativeScanResult> {
+  // 1. Pre-check `orca search --index-status --json`
   try {
-    const { stdout } = await execOrca(['bot', 'list', '--json'])
-    bots = parseBotListOutput(stdout)
-  } catch {
-    // fallback to plain text
-  }
-  if (bots.length === 0) {
-    try {
-      const { stdout } = await execOrca(['bot', 'list'])
-      bots = parseBotListOutput(stdout)
-    } catch {
-      bots = []
+    const { stdout } = await execOrca(['search', '--index-status', '--json'])
+    const statusParsed = JSON.parse(stdout) as {
+      ok?: boolean
+      result?: { enabled?: boolean }
+    }
+    if (statusParsed?.result?.enabled === false) {
+      return {
+        ok: false,
+        candidates: [],
+        message: SEARCH_DISABLED_MESSAGE
+      }
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      candidates: [],
+      message: `检查 Orca 会话搜索状态失败：${err instanceof Error ? err.message : String(err)}`
     }
   }
 
-  for (const bot of bots) {
-    try {
-      const { stdout } = await execOrca(['bot', 'chats', '--bot', bot.name, '--json'])
-      const parsed = JSON.parse(stdout) as {
-        result?: { chats?: RawBotChat[] }
-        chats?: RawBotChat[]
-      }
-      const chats = parsed?.result?.chats ?? parsed?.chats ?? []
-      if (!Array.isArray(chats)) continue
+  // 2. Query `orca search --query "*" --since <iso> --sort newest --limit 50 --json`
+  const windowHours = Math.max(1, settings.activeWindowHours)
+  const windowMs = windowHours * 3600 * 1000
+  const minSilence = Math.max(0, settings.silenceMinutes)
+  const sinceIso = new Date(nowMs - windowMs).toISOString()
 
-      for (const chat of chats) {
-        if (!chat || !chat.id || chat.closed) continue
-        const lastActivityAt = normalizeTimestampMs(chat.lastActivityAt)
-        if (!lastActivityAt) continue
-        const ageMs = nowMs - lastActivityAt
-        if (ageMs > windowMs) continue
-        const silenceMinutes = Math.max(0, Math.floor(ageMs / 60000))
-        if (silenceMinutes < minSilence) continue
+  let searchParsed: {
+    ok?: boolean
+    result?: {
+      kind?: string
+      reason?: string
+      hits?: RawSearchHit[]
+      results?: RawSearchHit[]
+      sessions?: RawSearchHit[]
+      items?: RawSearchHit[]
+    }
+    hits?: RawSearchHit[]
+  }
+  try {
+    const { stdout } = await execOrca([
+      'search',
+      '--query',
+      '*',
+      '--since',
+      sinceIso,
+      '--sort',
+      'newest',
+      '--limit',
+      '50',
+      '--json'
+    ])
+    searchParsed = JSON.parse(stdout) as typeof searchParsed
+  } catch (err) {
+    return {
+      ok: false,
+      candidates: [],
+      message: `Orca 会话搜索失败：${err instanceof Error ? err.message : String(err)}`
+    }
+  }
 
-        const title = (chat.title && chat.title.trim()) || `${bot.name} 会话`
-        if (isExcludedTitle(title, settings.excludeTitleKeywords)) continue
+  if (searchParsed?.result?.kind === 'unavailable' && searchParsed?.result?.reason === 'disabled') {
+    return {
+      ok: false,
+      candidates: [],
+      message: SEARCH_DISABLED_MESSAGE
+    }
+  }
 
-        const combinedText = [chat.lastSaid, chat.lastAsked].filter(Boolean).join('\n')
-        const files = extractFilePaths(combinedText, homeDir)
-        const signals = detectSignals(combinedText)
-        if (files.length === 0 && !signals.hasQuestion && !signals.hasDelivery) continue
+  const hits =
+    searchParsed?.result?.hits ??
+    searchParsed?.result?.results ??
+    searchParsed?.result?.sessions ??
+    searchParsed?.result?.items ??
+    searchParsed?.hits ??
+    []
 
-        const summarySource = chat.lastSaid || chat.lastAsked || title
-        upsertCandidate({
-          key: `bot_chat:${bot.name}:${chat.id}`,
-          source: 'bot_chat',
-          bot: bot.name,
-          chat_id: chat.id,
-          title,
-          summary: summarySource.slice(0, 240),
+  const candidatesByKey = new Map<string, Partial<InboxTicket>>()
+  if (Array.isArray(hits)) {
+    for (let i = 0; i < hits.length; i++) {
+      const hit = hits[i]
+      if (!hit || typeof hit !== 'object') continue
+
+      const sessionId = hit.sessionId || hit.session_id || hit.id || `hit_${i}`
+      const lastActivityAt =
+        normalizeTimestampMs(
+          hit.updatedAt ?? hit.updated_at ?? hit.lastActivityAt ?? hit.last_activity_at ?? hit.timestamp
+        ) || nowMs
+
+      const ageMs = nowMs - lastActivityAt
+      if (ageMs > windowMs) continue
+      const silenceMinutes = Math.max(0, Math.floor(ageMs / 60000))
+      if (silenceMinutes < minSilence) continue
+
+      const workspacePath =
+        hit.workspacePath || hit.workspace_path || hit.path || hit.cwd || hit.projectPath || null
+      const agent = hit.agent || hit.agentType || null
+      const rawTitle =
+        (hit.title && hit.title.trim()) ||
+        (hit.sessionTitle && hit.sessionTitle.trim()) ||
+        (hit.conversationName && hit.conversationName.trim()) ||
+        (workspacePath ? `${workspacePath.split(/[\\/]/).filter(Boolean).pop() || '工作区'} 会话` : null) ||
+        (agent ? `${agent} 会话` : 'Orca 会话')
+
+      if (isExcludedTitle(rawTitle, settings.excludeTitleKeywords)) continue
+
+      const snippetText =
+        hit.lastAssistantMessage ||
+        hit.summary ||
+        hit.snippet ||
+        hit.preview ||
+        hit.matchedText ||
+        hit.text ||
+        ''
+
+      const explicitFiles = Array.isArray(hit.files)
+        ? hit.files.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+        : []
+      const files = Array.from(new Set([...explicitFiles, ...extractFilePaths(snippetText, homeDir)]))
+      const signals = detectSignals(snippetText)
+      if (files.length === 0 && !signals.hasQuestion && !signals.hasDelivery) continue
+
+      const key = hit.key || `orca_search:${sessionId}`
+      const prev = candidatesByKey.get(key)
+      if (!prev || lastActivityAt >= (prev.last_activity_at || 0)) {
+        candidatesByKey.set(key, {
+          key,
+          source: workspacePath ? 'worktree' : 'external',
+          bot: null,
+          session_id: sessionId,
+          workspace_path: workspacePath,
+          title: rawTitle,
+          summary: (snippetText || rawTitle).slice(0, 240),
           reason: resolveReason(files.length, signals.hasQuestion),
           files,
-          last_asked: chat.lastAsked ?? null,
-          last_said: chat.lastSaid ?? null,
+          last_said: snippetText || null,
           last_activity_at: lastActivityAt,
           silence_minutes: silenceMinutes
         })
       }
-    } catch {
-      // Skip failing bot so other bots/worktrees still scan cleanly.
     }
   }
 
-  // 2. Scan non-Bot worktree idle/waiting/blocked sessions
-  try {
-    const { stdout } = await execOrca([
-      'worktree',
-      'ps',
-      '--since',
-      `${Math.max(1, settings.activeWindowHours)}h`,
-      '--json'
-    ])
-    const parsed = JSON.parse(stdout) as {
-      result?: { worktrees?: RawWorktree[] }
-      worktrees?: RawWorktree[]
-    }
-    const worktrees = parsed?.result?.worktrees ?? parsed?.worktrees ?? []
-    if (Array.isArray(worktrees)) {
-      for (const wt of worktrees) {
-        if (!wt || wt.bot || wt.botHome) continue
-        const agents = Array.isArray(wt.agents) ? wt.agents : []
-        for (const agent of agents) {
-          if (!agent) continue
-          const state = (agent.state || '').toLowerCase()
-          if (state !== 'idle' && state !== 'waiting' && state !== 'blocked') continue
-
-          const lastActivityAt =
-            normalizeTimestampMs(agent.updatedAt) ||
-            normalizeTimestampMs(agent.stateStartedAt) ||
-            normalizeTimestampMs(wt.lastActivityAt)
-          if (!lastActivityAt) continue
-
-          const ageMs = nowMs - lastActivityAt
-          if (ageMs > windowMs) continue
-          const silenceMinutes = Math.max(0, Math.floor(ageMs / 60000))
-          if (silenceMinutes < minSilence) continue
-
-          const title =
-            agent.taskTitle ||
-            agent.displayName ||
-            agent.conversationName ||
-            wt.displayName ||
-            wt.repo ||
-            '工作区会话'
-          if (isExcludedTitle(title, settings.excludeTitleKeywords)) continue
-
-          const combinedText = [agent.lastAssistantMessage, agent.prompt].filter(Boolean).join('\n')
-          const files = extractFilePaths(combinedText, homeDir)
-          const signals = detectSignals(combinedText)
-          if (files.length === 0 && !signals.hasQuestion && !signals.hasDelivery) continue
-
-          const sessionId = agent.orcaSessionId || agent.paneKey || 'default'
-          const wtKey = wt.worktreeId || wt.path || wt.repo || 'workspace'
-          const summarySource = agent.lastAssistantMessage || agent.prompt || title
-
-          upsertCandidate({
-            key: `worktree:${wtKey}:${sessionId}`,
-            source: 'worktree',
-            bot: null,
-            session_id: sessionId,
-            workspace_path: wt.path ?? null,
-            title,
-            summary: summarySource.slice(0, 240),
-            reason: resolveReason(files.length, signals.hasQuestion),
-            files,
-            last_asked: agent.prompt ?? null,
-            last_said: agent.lastAssistantMessage ?? null,
-            last_activity_at: lastActivityAt,
-            silence_minutes: silenceMinutes
-          })
-        }
-      }
-    }
-  } catch {
-    // Worktree scan failure should not crash the scan.
+  return {
+    ok: true,
+    candidates: Array.from(candidatesByKey.values())
   }
-
-  return Array.from(candidatesByKey.values())
 }

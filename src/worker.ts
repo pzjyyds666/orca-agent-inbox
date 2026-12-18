@@ -22,7 +22,7 @@ import type {
   TicketsFile,
   UpdateStatusResult
 } from './protocol'
-import { parseBotListOutput, scanOrcaNative } from './scanner'
+import { parseBotListOutput, scanOrcaNative, type NativeScanResult } from './scanner'
 
 export { parseBotListOutput }
 
@@ -34,7 +34,7 @@ export interface WorkerDeps {
   execOrca: (args: string[]) => Promise<{ stdout: string; stderr: string }>
   openPath: (targetPath: string) => Promise<void>
   copyToClipboard: (text: string) => Promise<void>
-  scanOrcaNative: (settings: InboxSettings) => Promise<Partial<InboxTicket>[]>
+  scanOrcaNative: (settings: InboxSettings) => Promise<NativeScanResult>
   scanMcp: (settings: InboxSettings) => Promise<Partial<InboxTicket>[]>
   testMcp: (config: McpSourceConfig) => Promise<TestMcpResult>
 }
@@ -485,10 +485,27 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps): void {
 
     if (settings.sourceMode === 'orca_native' || settings.sourceMode === 'both') {
       try {
-        const nativeItems = await deps.scanOrcaNative(settings)
-        rawCandidates.push(...nativeItems)
+        const nativeRes = await deps.scanOrcaNative(settings)
+        if (!nativeRes.ok) {
+          const msg = nativeRes.message || 'Orca 原生扫描未就绪'
+          if (settings.sourceMode === 'orca_native') {
+            return {
+              ok: false,
+              added: 0,
+              total: currentTotal,
+              message: msg
+            }
+          }
+          warnings.push(msg)
+        } else {
+          rawCandidates.push(...nativeRes.candidates)
+        }
       } catch (err) {
-        warnings.push(`Orca 原生扫描失败：${err instanceof Error ? err.message : String(err)}`)
+        const msg = `Orca 原生扫描失败：${err instanceof Error ? err.message : String(err)}`
+        if (settings.sourceMode === 'orca_native') {
+          return { ok: false, added: 0, total: currentTotal, message: msg }
+        }
+        warnings.push(msg)
       }
     }
 

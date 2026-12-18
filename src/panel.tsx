@@ -8,6 +8,7 @@ import {
   Card,
   Collapsible,
   EmptyState,
+  Field,
   Heading,
   Input,
   plugin,
@@ -32,6 +33,7 @@ import type {
   InboxSettings,
   InboxTicket,
   McpSourceConfig,
+  McpTransport,
   TicketSource,
   TicketStatus
 } from './protocol'
@@ -44,10 +46,10 @@ interface SettingsFormState {
   silenceMinutes: string
   activeWindowHours: string
   excludeKeywords: string
-  mcpCommand: string
-  mcpArgs: string
-  mcpSearchToolName: string
-  mcpSearchQuery: string
+  mcpTransport: McpTransport
+  mcpCommandLine: string
+  mcpUrl: string
+  mcpHeaders: string
   mcpLimit: string
 }
 
@@ -57,10 +59,10 @@ function defaultFormState(): SettingsFormState {
     silenceMinutes: '20',
     activeWindowHours: '48',
     excludeKeywords: '巡检, patrol, heartbeat',
-    mcpCommand: '',
-    mcpArgs: '',
-    mcpSearchToolName: 'search_sessions',
-    mcpSearchQuery: 'session',
+    mcpTransport: 'stdio',
+    mcpCommandLine: '',
+    mcpUrl: '',
+    mcpHeaders: '',
     mcpLimit: '20'
   }
 }
@@ -71,18 +73,17 @@ function settingsToForm(s: InboxSettings): SettingsFormState {
     silenceMinutes: String(s.silenceMinutes),
     activeWindowHours: String(s.activeWindowHours),
     excludeKeywords: s.excludeTitleKeywords.join(', '),
-    mcpCommand: s.mcp.command,
-    mcpArgs: s.mcp.args.join(' '),
-    mcpSearchToolName: s.mcp.searchToolName,
-    mcpSearchQuery: s.mcp.searchQuery,
-    mcpLimit: String(s.mcp.limit)
+    mcpTransport: s.mcp.transport === 'http' ? 'http' : 'stdio',
+    mcpCommandLine: s.mcp.commandLine || '',
+    mcpUrl: s.mcp.url || '',
+    mcpHeaders: s.mcp.headers || '',
+    mcpLimit: String(s.mcp.limit || 20)
   }
 }
 
-function parseListInput(raw: string, allowSpaces: boolean): string[] {
-  const sep = allowSpaces ? /[\s,，]+/ : /[,，]+/
+export function parseExcludeKeywords(raw: string): string[] {
   return raw
-    .split(sep)
+    .split(/[,，、]+/)
     .map((item) => item.trim())
     .filter(Boolean)
 }
@@ -95,13 +96,13 @@ function formToSettings(form: SettingsFormState): InboxSettings {
     sourceMode: form.sourceMode,
     silenceMinutes: Number.isFinite(silence) && silence >= 0 ? silence : 20,
     activeWindowHours: Number.isFinite(windowHours) && windowHours >= 1 ? windowHours : 48,
-    excludeTitleKeywords: parseListInput(form.excludeKeywords, false),
+    excludeTitleKeywords: parseExcludeKeywords(form.excludeKeywords),
     mcp: {
       enabled: form.sourceMode !== 'orca_native',
-      command: form.mcpCommand.trim(),
-      args: parseListInput(form.mcpArgs, true),
-      searchToolName: form.mcpSearchToolName.trim() || 'search_sessions',
-      searchQuery: form.mcpSearchQuery.trim() || 'session',
+      transport: form.mcpTransport,
+      commandLine: form.mcpCommandLine.trim(),
+      url: form.mcpUrl.trim(),
+      headers: form.mcpHeaders.trim(),
       limit: Number.isFinite(limit) && limit >= 1 ? limit : 20
     }
   }
@@ -240,6 +241,7 @@ async function saveSettings(): Promise<void> {
     if (res.ok) {
       set(settingsFormAtom, settingsToForm(res.settings))
       set(noticeAtom, { tone: 'success', text: res.message || '设置已保存' })
+      set(settingsOpenAtom, false)
     } else {
       set(noticeAtom, { tone: 'danger', text: res.message || '保存设置失败' })
     }
@@ -256,8 +258,12 @@ async function saveSettings(): Promise<void> {
 async function testMcpConnection(): Promise<void> {
   const settings = formToSettings(read(settingsFormAtom))
   const config: McpSourceConfig = settings.mcp
-  if (!config.command) {
-    set(mcpTestResultAtom, { tone: 'warning', text: '请先填写 MCP 启动命令', tools: [] })
+  if (config.transport === 'stdio' && !config.commandLine) {
+    set(mcpTestResultAtom, { tone: 'warning', text: '请先填写启动命令', tools: [] })
+    return
+  }
+  if (config.transport === 'http' && !config.url) {
+    set(mcpTestResultAtom, { tone: 'warning', text: '请先填写服务地址 (URL)', tools: [] })
     return
   }
   set(testingMcpAtom, true)
@@ -378,48 +384,23 @@ export default function Panel() {
   const pendingTickets = tickets.filter((t) => t.status === 'pending')
   const archivedTickets = tickets.filter((t) => t.status !== 'pending')
 
-  return (
-    <Stack gap="sm">
-      <Row justify="between" align="center">
-        <Row gap="xs" align="center">
-          <Heading level={2}>Agent 收件箱</Heading>
-          <Badge tone={pendingTickets.length > 0 ? 'accent' : 'neutral'}>
-            {pendingTickets.length}
-          </Badge>
-        </Row>
-        <Row gap="xs">
-          <Button
-            size="xs"
-            variant={settingsOpen ? 'solid' : 'ghost'}
-            tone={settingsOpen ? 'accent' : 'neutral'}
-            icon="settings"
-            onPress={() => set(settingsOpenAtom, !settingsOpen)}
-          >
-            设置
-          </Button>
+  if (settingsOpen) {
+    return (
+      <Stack gap="sm">
+        <Row justify="between" align="center">
           <Button
             size="xs"
             variant="ghost"
-            icon="search"
-            disabled={scanning || loading}
-            onPress={runScan}
+            onPress={() => set(settingsOpenAtom, false)}
           >
-            巡检
+            ← 返回收件箱
           </Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            icon="refresh"
-            disabled={loading || scanning}
-            onPress={refresh}
-          >
-            刷新
-          </Button>
+          <Heading level={2}>收件箱设置</Heading>
         </Row>
-      </Row>
 
-      {settingsOpen ? (
-        <Card title="收件箱设置" description="配置数据源模式、筛选条件与自定义 MCP 服务">
+        {notice ? <Callout tone={notice.tone} title={notice.text} /> : null}
+
+        <Card>
           <Stack gap="sm">
             <Select
               label="数据源模式"
@@ -436,23 +417,34 @@ export default function Panel() {
               }}
             />
 
-            <Row gap="xs">
+            <Field
+              label="多久没回复算待办（分钟）"
+              description="Agent 发出最后一条消息后超过该时间未继续，即收入待办"
+            >
               <Input
-                label="静默分钟数"
+                label="多久没回复算待办（分钟）"
+                labelHidden
                 value={settingsForm.silenceMinutes}
                 placeholder="20"
                 onChange={(val) => patchSettingsForm({ silenceMinutes: val })}
               />
+            </Field>
+
+            <Field
+              label="只看最近几小时的对话"
+              description="例如填 48，表示只扫描过去 48 小时内有过活动的会话"
+            >
               <Input
-                label="时间窗（小时）"
+                label="只看最近几小时的对话"
+                labelHidden
                 value={settingsForm.activeWindowHours}
                 placeholder="48"
                 onChange={(val) => patchSettingsForm({ activeWindowHours: val })}
               />
-            </Row>
+            </Field>
 
             <Input
-              label="排除关键词（逗号分隔）"
+              label="忽略包含这些词的会话（中英文逗号分隔）"
               value={settingsForm.excludeKeywords}
               placeholder="巡检, patrol, heartbeat"
               onChange={(val) => patchSettingsForm({ excludeKeywords: val })}
@@ -462,34 +454,46 @@ export default function Panel() {
               <Stack gap="xs">
                 <Separator />
                 <Text weight="semibold" size="xs">
-                  MCP 服务配置 (stdio)
+                  MCP 服务配置
                 </Text>
-                <Input
-                  label="启动命令"
-                  value={settingsForm.mcpCommand}
-                  placeholder="/path/to/mcp-server"
-                  onChange={(val) => patchSettingsForm({ mcpCommand: val })}
+
+                <Select
+                  label="连接方式"
+                  value={settingsForm.mcpTransport}
+                  options={[
+                    { value: 'stdio', label: '本地命令 (stdio)' },
+                    { value: 'http', label: '远程地址 (http)' }
+                  ]}
+                  onChange={(val) => {
+                    const next: McpTransport = val === 'http' ? 'http' : 'stdio'
+                    patchSettingsForm({ mcpTransport: next })
+                  }}
                 />
-                <Input
-                  label="启动参数"
-                  value={settingsForm.mcpArgs}
-                  placeholder="空格或逗号分隔，例如 --stdio"
-                  onChange={(val) => patchSettingsForm({ mcpArgs: val })}
-                />
-                <Row gap="xs">
+
+                {settingsForm.mcpTransport === 'stdio' ? (
                   <Input
-                    label="工具名"
-                    value={settingsForm.mcpSearchToolName}
-                    placeholder="search_sessions"
-                    onChange={(val) => patchSettingsForm({ mcpSearchToolName: val })}
+                    label="启动命令（一行完整命令）"
+                    value={settingsForm.mcpCommandLine}
+                    placeholder="/path/to/mcp-server --stdio 或粘贴 JSON 配置"
+                    onChange={(val) => patchSettingsForm({ mcpCommandLine: val })}
                   />
-                  <Input
-                    label="查询词"
-                    value={settingsForm.mcpSearchQuery}
-                    placeholder="session"
-                    onChange={(val) => patchSettingsForm({ mcpSearchQuery: val })}
-                  />
-                </Row>
+                ) : (
+                  <Stack gap="xs">
+                    <Input
+                      label="服务地址 (URL)"
+                      value={settingsForm.mcpUrl}
+                      placeholder="http://127.0.0.1:3000/mcp"
+                      onChange={(val) => patchSettingsForm({ mcpUrl: val })}
+                    />
+                    <Input
+                      label="Bearer Token / Header（可选）"
+                      value={settingsForm.mcpHeaders}
+                      placeholder="留空则不发送鉴权头"
+                      onChange={(val) => patchSettingsForm({ mcpHeaders: val })}
+                    />
+                  </Stack>
+                )}
+
                 <Row gap="xs" align="center">
                   <Button
                     size="xs"
@@ -501,11 +505,9 @@ export default function Panel() {
                     {testingMcp ? '测试中...' : '测试连接'}
                   </Button>
                 </Row>
+
                 {mcpTestResult ? (
-                  <Callout
-                    tone={mcpTestResult.tone}
-                    title={mcpTestResult.text}
-                  >
+                  <Callout tone={mcpTestResult.tone} title={mcpTestResult.text}>
                     {mcpTestResult.tools.length > 0 ? (
                       <Text size="xs" muted>
                         {`可用工具：${mcpTestResult.tools.join(', ')}`}
@@ -532,12 +534,53 @@ export default function Panel() {
                 variant="ghost"
                 onPress={() => set(settingsOpenAtom, false)}
               >
-                收起
+                ← 返回收件箱
               </Button>
             </Row>
           </Stack>
         </Card>
-      ) : null}
+      </Stack>
+    )
+  }
+
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center">
+        <Row gap="xs" align="center">
+          <Heading level={2}>Agent 收件箱</Heading>
+          <Badge tone={pendingTickets.length > 0 ? 'accent' : 'neutral'}>
+            {pendingTickets.length}
+          </Badge>
+        </Row>
+        <Row gap="xs">
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="settings"
+            onPress={() => set(settingsOpenAtom, true)}
+          >
+            设置
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="search"
+            disabled={scanning || loading}
+            onPress={runScan}
+          >
+            巡检
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="refresh"
+            disabled={loading || scanning}
+            onPress={refresh}
+          >
+            刷新
+          </Button>
+        </Row>
+      </Row>
 
       {notice ? <Callout tone={notice.tone} title={notice.text} /> : null}
 

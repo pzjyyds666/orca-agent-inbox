@@ -49,14 +49,21 @@ function makeDefaultSettings(): InboxSettings {
     excludeTitleKeywords: ['巡检', 'patrol', 'heartbeat'],
     mcp: {
       enabled: false,
-      command: '',
-      args: [],
-      searchToolName: 'search_sessions',
-      searchQuery: 'session',
+      transport: 'stdio',
+      commandLine: '',
+      url: '',
+      headers: '',
       limit: 20
     }
   }
 }
+
+test('parseExcludeKeywords splits by English comma, Chinese comma, and ideographic comma', () => {
+  assert.deepEqual(
+    panel.parseExcludeKeywords('巡检, patrol，heartbeat、noise , '),
+    ['巡检', 'patrol', 'heartbeat', 'noise']
+  )
+})
 
 test('renders tickets, opens files, sends reply to selected bot, and switches tabs', async () => {
   const tickets = makeTickets()
@@ -107,11 +114,9 @@ test('renders tickets, opens files, sends reply to selected bot, and switches ta
   assert.ok(view.find({ text: 'Bot · BotAlpha' }))
   assert.ok(view.find({ text: '静默 45 分钟' }))
 
-  // Open file button
   await view.press({ type: 'Button', text: 'report.md' })
   assert.deepEqual(openedFiles, ['/workspace/demo/report.md'])
 
-  // Select target bot, type reply, and send
   await view.select({ label: '目标 Bot' }, 'BotBeta')
   await view.type({ label: '回复内容' }, '请 BotBeta 复核后发布')
   await view.press({ text: '发送并归档' })
@@ -122,7 +127,6 @@ test('renders tickets, opens files, sends reply to selected bot, and switches ta
   assert.equal(view.find({ role: 'status' })?.text, '0')
   assert.ok(view.find({ label: '暂无待处理工单' }))
 
-  // Switch to archived tab and restore one ticket
   await view.select({ label: '工单分类' }, 'archived')
   assert.ok(view.find({ text: '分支合并确认' }))
   await view.press({ text: '恢复待办' })
@@ -133,7 +137,7 @@ test('renders tickets, opens files, sends reply to selected bot, and switches ta
   await view.unmount()
 })
 
-test('toggles settings drawer, renders MCP config when selected, tests connection, and saves settings', async () => {
+test('switches to standalone settings page, hides ticket list, supports stdio/http MCP and Chinese comma keywords', async () => {
   let currentSettings = makeDefaultSettings()
   const savedPayloads: InboxSettings[] = []
   const testedConfigs: McpSourceConfig[] = []
@@ -141,7 +145,7 @@ test('toggles settings drawer, renders MCP config when selected, tests connectio
   const host = mockHost({
     requests: {
       'inbox.listTickets': () => ({
-        tickets: [],
+        tickets: makeTickets(),
         bots,
         updatedAt: null
       }),
@@ -156,7 +160,8 @@ test('toggles settings drawer, renders MCP config when selected, tests connectio
         return {
           ok: true,
           tools: ['search_sessions', 'read_session'],
-          message: '连接成功，发现 2 个工具'
+          selectedTool: 'search_sessions',
+          message: '连接成功，发现 2 个工具（将自动使用 search_sessions）'
         }
       }
     }
@@ -164,37 +169,62 @@ test('toggles settings drawer, renders MCP config when selected, tests connectio
 
   const view = await mount(panel, { host })
 
-  // Settings panel is initially closed
+  // Inbox list is visible initially, settings page is not
+  assert.ok(view.find({ label: '工单分类' }))
   assert.equal(view.find({ label: '数据源模式' }), null)
 
-  // Open settings panel
+  // Open standalone settings page -> ticket list and Tabs must be completely hidden
   await view.press({ type: 'Button', text: '设置' })
+  assert.equal(view.find({ label: '工单分类' }), null)
+  assert.equal(view.find({ text: '日报待审阅' }), null)
   assert.ok(view.find({ label: '数据源模式' }))
-  assert.equal(view.find({ label: '启动命令' }), null)
+  assert.ok(view.find({ label: '多久没回复算待办（分钟）' }))
+  assert.ok(view.find({ label: '只看最近几小时的对话' }))
+  assert.ok(view.find({ label: '忽略包含这些词的会话（中英文逗号分隔）' }))
 
-  // Switch to 'both' mode -> MCP fields appear
+  // Tool name and query inputs must NOT exist
+  assert.equal(view.find({ label: '工具名' }), null)
+  assert.equal(view.find({ label: '查询词' }), null)
+
+  // Enter Chinese/English comma-separated keywords (appends to existing value)
+  await view.type(
+    { label: '忽略包含这些词的会话（中英文逗号分隔）' },
+    '，alpha、beta'
+  )
+
+  // Switch to 'both' mode -> stdio one-line command input appears
   await view.select({ label: '数据源模式' }, 'both')
-  assert.ok(view.find({ label: '启动命令' }))
-  assert.ok(view.find({ label: '工具名' }))
+  assert.ok(view.find({ label: '连接方式' }))
+  assert.ok(view.find({ label: '启动命令（一行完整命令）' }))
+  await view.type({ label: '启动命令（一行完整命令）' }, '/usr/local/bin/demo-mcp --stdio')
 
-  await view.type({ label: '启动命令' }, '/usr/local/bin/demo-mcp')
-  await view.type({ label: '启动参数' }, '--stdio --verbose')
+  // Test stdio connection
   await view.press({ type: 'Button', text: '测试连接' })
-
   assert.equal(testedConfigs.length, 1)
-  assert.equal(testedConfigs[0].command, '/usr/local/bin/demo-mcp')
-  assert.deepEqual(testedConfigs[0].args, ['--stdio', '--verbose'])
+  assert.equal(testedConfigs[0].transport, 'stdio')
+  assert.equal(testedConfigs[0].commandLine, '/usr/local/bin/demo-mcp --stdio')
   assert.ok(view.find({ text: '可用工具：search_sessions, read_session' }))
 
+  // Switch to HTTP transport -> URL and optional header inputs appear
+  await view.select({ label: '连接方式' }, 'http')
+  assert.ok(view.find({ label: '服务地址 (URL)' }))
+  assert.ok(view.find({ label: 'Bearer Token / Header（可选）' }))
+  await view.type({ label: '服务地址 (URL)' }, 'http://127.0.0.1:3000/mcp')
+
+  // Save settings -> returns to inbox list automatically
   await view.press({ type: 'Button', text: '保存设置' })
   assert.equal(savedPayloads.length, 1)
   assert.equal(savedPayloads[0].sourceMode, 'both')
-  assert.equal(savedPayloads[0].mcp.enabled, true)
-  assert.equal(savedPayloads[0].mcp.command, '/usr/local/bin/demo-mcp')
-
-  // Collapse settings drawer
-  await view.press({ type: 'Button', text: '收起' })
-  assert.equal(view.find({ label: '数据源模式' }), null)
+  assert.deepEqual(savedPayloads[0].excludeTitleKeywords, [
+    '巡检',
+    'patrol',
+    'heartbeat',
+    'alpha',
+    'beta'
+  ])
+  assert.equal(savedPayloads[0].mcp.transport, 'http')
+  assert.equal(savedPayloads[0].mcp.url, 'http://127.0.0.1:3000/mcp')
+  assert.ok(view.find({ label: '工单分类' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

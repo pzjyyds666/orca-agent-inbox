@@ -3,13 +3,14 @@ export type TicketSource = 'bot_chat' | 'worktree' | 'external'
 export type TicketReason = 'file' | 'question' | 'file_and_question'
 export type TicketStatus = 'pending' | 'done' | 'snoozed' | 'ignored'
 export type DataSourceMode = 'orca_native' | 'mcp' | 'both'
+export type McpTransport = 'stdio' | 'http'
 
 export interface McpSourceConfig {
   enabled: boolean
-  command: string
-  args: string[]
-  searchToolName: string
-  searchQuery: string
+  transport: McpTransport
+  commandLine: string
+  url: string
+  headers?: string
   limit: number
 }
 
@@ -30,6 +31,7 @@ export interface SaveSettingsResult {
 export interface TestMcpResult {
   ok: boolean
   tools: string[]
+  selectedTool?: string | null
   message: string
 }
 
@@ -133,7 +135,7 @@ declare module 'orca' {
     'inbox.getSettings': { output: InboxSettings }
     /** Persists inbox settings to ~/.orca/inbox/settings.json. */
     'inbox.saveSettings': { input: InboxSettings; output: SaveSettingsResult }
-    /** Tests an MCP stdio server connection with initialize + tools/list. */
+    /** Tests an MCP server (stdio or http) with initialize + tools/list. */
     'inbox.testMcp': { input: McpSourceConfig; output: TestMcpResult }
   }
   interface PluginPanelEvents {

@@ -6,13 +6,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { listTools, scanMcpSource } from './mcpClient'
+import { listToolDefs, resolveMcpTarget, scanMcpSource, selectSessionTool } from './mcpClient'
 import type {
   BotInfo,
   DataSourceMode,
   InboxSettings,
   InboxTicket,
   McpSourceConfig,
+  McpTransport,
   OpenFileResult,
   RunScanResult,
   SaveSettingsResult,
@@ -54,10 +55,10 @@ export function defaultSettings(): InboxSettings {
     excludeTitleKeywords: ['巡检', 'patrol', 'heartbeat'],
     mcp: {
       enabled: false,
-      command: '',
-      args: [],
-      searchToolName: 'search_sessions',
-      searchQuery: 'session',
+      transport: 'stdio',
+      commandLine: '',
+      url: '',
+      headers: '',
       limit: 20
     }
   }
@@ -89,24 +90,25 @@ export function normalizeSettings(raw?: Partial<InboxSettings> | null): InboxSet
         .filter(Boolean)
     : base.excludeTitleKeywords
 
-  const rawMcp = raw.mcp && typeof raw.mcp === 'object' ? raw.mcp : ({} as Partial<McpSourceConfig>)
+  const rawMcp =
+    raw.mcp && typeof raw.mcp === 'object'
+      ? (raw.mcp as Partial<McpSourceConfig> & { command?: string; args?: string[] })
+      : ({} as Partial<McpSourceConfig> & { command?: string; args?: string[] })
+
+  const transport: McpTransport = rawMcp.transport === 'http' ? 'http' : 'stdio'
+  // Migrate legacy { command, args } if present in an older settings.json
+  const legacyCommandLine =
+    typeof rawMcp.command === 'string' && rawMcp.command.trim()
+      ? [rawMcp.command.trim(), ...(Array.isArray(rawMcp.args) ? rawMcp.args : [])].join(' ')
+      : ''
+
   const mcp: McpSourceConfig = {
     enabled: typeof rawMcp.enabled === 'boolean' ? rawMcp.enabled : sourceMode !== 'orca_native',
-    command: typeof rawMcp.command === 'string' ? rawMcp.command.trim() : base.mcp.command,
-    args: Array.isArray(rawMcp.args)
-      ? rawMcp.args
-          .filter((a): a is string => typeof a === 'string')
-          .map((a) => a.trim())
-          .filter(Boolean)
-      : base.mcp.args,
-    searchToolName:
-      typeof rawMcp.searchToolName === 'string' && rawMcp.searchToolName.trim()
-        ? rawMcp.searchToolName.trim()
-        : base.mcp.searchToolName,
-    searchQuery:
-      typeof rawMcp.searchQuery === 'string' && rawMcp.searchQuery.trim()
-        ? rawMcp.searchQuery.trim()
-        : base.mcp.searchQuery,
+    transport,
+    commandLine:
+      typeof rawMcp.commandLine === 'string' ? rawMcp.commandLine.trim() : legacyCommandLine,
+    url: typeof rawMcp.url === 'string' ? rawMcp.url.trim() : base.mcp.url,
+    headers: typeof rawMcp.headers === 'string' ? rawMcp.headers.trim() : base.mcp.headers,
     limit:
       typeof rawMcp.limit === 'number' && Number.isFinite(rawMcp.limit) && rawMcp.limit >= 1
         ? Math.floor(rawMcp.limit)
@@ -195,16 +197,23 @@ function defaultDeps(): WorkerDeps {
     scanMcp: (settings) => scanMcpSource(settings.mcp, settings),
     testMcp: async (config) => {
       try {
-        const tools = await listTools(config)
+        const defs = await listToolDefs(config)
+        const tools = defs.map((t) => t.name)
+        const selected = selectSessionTool(defs)
         return {
           ok: true,
           tools,
-          message: tools.length > 0 ? `连接成功，发现 ${tools.length} 个工具` : '连接成功，但未返回任何工具'
+          selectedTool: selected?.name ?? null,
+          message:
+            tools.length > 0
+              ? `连接成功，发现 ${tools.length} 个工具${selected ? `（将自动使用 ${selected.name}）` : ''}`
+              : '连接成功，但未返回任何工具'
         }
       } catch (err) {
         return {
           ok: false,
           tools: [],
+          selectedTool: null,
           message: err instanceof Error ? err.message : String(err)
         }
       }
@@ -484,16 +493,27 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps): void {
     }
 
     if (settings.sourceMode === 'mcp' || settings.sourceMode === 'both') {
-      if (!settings.mcp.command.trim()) {
+      let hasValidTarget = true
+      try {
+        resolveMcpTarget(settings.mcp)
+      } catch {
+        hasValidTarget = false
+      }
+
+      if (!hasValidTarget) {
+        const missingMsg =
+          settings.mcp.transport === 'http'
+            ? '请先在设置中配置 MCP 服务地址 (URL)'
+            : '请先在设置中配置 MCP 启动命令'
         if (settings.sourceMode === 'mcp') {
           return {
             ok: false,
             added: 0,
             total: currentTotal,
-            message: '请先在设置中配置 MCP 启动命令'
+            message: missingMsg
           }
         }
-        warnings.push('MCP 未配置启动命令，已仅使用 Orca 原生扫描')
+        warnings.push('MCP 未配置有效地址或命令，已仅使用 Orca 原生扫描')
       } else {
         try {
           const mcpItems = await deps.scanMcp(settings)

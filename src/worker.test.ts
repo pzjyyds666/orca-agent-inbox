@@ -1,10 +1,18 @@
-// Tests src/worker.ts, src/scanner.ts, and src/mcpClient.ts with generic fixtures and mocked/local stdio.
+// Tests src/worker.ts, src/scanner.ts, and src/mcpClient.ts with generic fixtures and stdio/http mocks.
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { listTools, scanMcpSource } from './mcpClient'
+import {
+  buildDefaultToolArgs,
+  listTools,
+  resolveMcpTarget,
+  scanMcpSource,
+  selectSessionTool,
+  splitCommandLine
+} from './mcpClient'
 import type { InboxSettings, McpSourceConfig, TicketsFile } from './protocol'
 import { extractFilePaths, scanOrcaNative } from './scanner'
 import { activateWithDeps, defaultSettings, parseBotListOutput, type WorkerDeps } from './worker'
@@ -27,7 +35,12 @@ function makeTestDeps(dir: string, overrides: Partial<WorkerDeps> = {}): WorkerD
     copyToClipboard: async () => {},
     scanOrcaNative: async () => [],
     scanMcp: async () => [],
-    testMcp: async () => ({ ok: true, tools: ['search_sessions'], message: '连接成功，发现 1 个工具' }),
+    testMcp: async () => ({
+      ok: true,
+      tools: ['search_sessions'],
+      selectedTool: 'search_sessions',
+      message: '连接成功，发现 1 个工具（将自动使用 search_sessions）'
+    }),
     ...overrides
   }
 }
@@ -72,6 +85,79 @@ test('extractFilePaths dynamically matches homeDir, tilde, and file:// URLs', ()
     '~/docs/draft.md',
     '/home/tester/logs/run.log'
   ])
+})
+
+test('splitCommandLine and resolveMcpTarget parse one-line commands and JSON snippets', () => {
+  assert.deepEqual(
+    splitCommandLine('"/path/with spaces/mcp-server" --flag \'hello world\' --port 3000'),
+    ['/path/with spaces/mcp-server', '--flag', 'hello world', '--port', '3000']
+  )
+
+  const fromLine = resolveMcpTarget({
+    enabled: true,
+    transport: 'stdio',
+    commandLine: '/usr/local/bin/demo-mcp --stdio',
+    url: '',
+    limit: 20
+  })
+  assert.deepEqual(fromLine, {
+    transport: 'stdio',
+    command: '/usr/local/bin/demo-mcp',
+    args: ['--stdio']
+  })
+
+  const fromJson = resolveMcpTarget({
+    enabled: true,
+    transport: 'stdio',
+    commandLine: JSON.stringify({
+      mcpServers: {
+        sessions: { command: 'npx', args: ['-y', '@demo/session-mcp'] }
+      }
+    }),
+    url: '',
+    limit: 20
+  })
+  assert.deepEqual(fromJson, {
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@demo/session-mcp']
+  })
+
+  const fromHttpJson = resolveMcpTarget({
+    enabled: true,
+    transport: 'stdio',
+    commandLine: JSON.stringify({ url: 'http://127.0.0.1:4100/mcp' }),
+    url: '',
+    headers: 'my-secret-token',
+    limit: 20
+  })
+  assert.deepEqual(fromHttpJson, {
+    transport: 'http',
+    url: 'http://127.0.0.1:4100/mcp',
+    headers: { Authorization: 'Bearer my-secret-token' }
+  })
+})
+
+test('selectSessionTool and buildDefaultToolArgs auto-detect tool and required schema fields', () => {
+  const tools = [
+    { name: 'ping' },
+    {
+      name: 'list_sessions',
+      inputSchema: {
+        properties: {
+          limit: { type: 'number' },
+          query: { type: 'string' }
+        },
+        required: ['query']
+      }
+    }
+  ]
+  const selected = selectSessionTool(tools)
+  assert.equal(selected?.name, 'list_sessions')
+  assert.deepEqual(buildDefaultToolArgs(selected!, 15), {
+    limit: 15,
+    query: ' '
+  })
 })
 
 test('scanOrcaNative scans bot chats and non-bot idle worktree sessions with filters', async () => {
@@ -201,78 +287,184 @@ test('scanOrcaNative scans bot chats and non-bot idle worktree sessions with fil
   assert.deepEqual(wtCandidate?.files, ['/home/tester/out/test.md'])
 })
 
-test('mcpClient performs stdio JSON-RPC handshake, lists tools, and normalizes search_sessions', async () => {
-  const mockServerScript = `
-    const readline = require('node:readline');
-    const rl = readline.createInterface({ input: process.stdin });
-    rl.on('line', (line) => {
-      if (!line.trim()) return;
-      const msg = JSON.parse(line);
-      if (msg.method === 'initialize') {
-        process.stdout.write(JSON.stringify({
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'mock-mcp', version: '1.0.0' } }
-        }) + '\\n');
-      } else if (msg.method === 'tools/list') {
-        process.stdout.write(JSON.stringify({
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: { tools: [{ name: 'search_sessions' }, { name: 'read_session' }] }
-        }) + '\\n');
-      } else if (msg.method === 'tools/call') {
-        process.stdout.write(JSON.stringify({
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {
-            content: [{
-              type: 'text',
-              text: JSON.stringify({
-                sessions: [
-                  {
-                    session_id: 'ext-1',
-                    title: '外部构建待确认',
-                    summary: '构建产物 ~/dist/app.zip 已生成，请确认发布？',
-                    last_activity_at: 1700000000000
-                  },
-                  {
-                    session_id: 'ext-2',
-                    title: 'Heartbeat Check',
-                    summary: 'ignored by keyword'
+test('mcpClient STDIO auto-detects session tool, fills schema args, and normalizes sessions', async () => {
+  await withTempDir(async (dir) => {
+    const mockServerPath = path.join(dir, 'mock-mcp-server.cjs')
+    const mockServerScript = `
+      const readline = require('node:readline');
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'mock-mcp', version: '1.0.0' } }
+          }) + '\\n');
+        } else if (msg.method === 'tools/list') {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              tools: [
+                { name: 'read_session' },
+                {
+                  name: 'search_sessions',
+                  inputSchema: {
+                    properties: { query: { type: 'string' }, limit: { type: 'number' } },
+                    required: ['query']
                   }
-                ]
-              })
-            }]
+                }
+              ]
+            }
+          }) + '\\n');
+        } else if (msg.method === 'tools/call') {
+          if (msg.params.name !== 'search_sessions' || typeof msg.params.arguments.query !== 'string') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'invalid params' } }) + '\\n');
+            return;
           }
-        }) + '\\n');
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  sessions: [
+                    {
+                      session_id: 'ext-1',
+                      title: '外部构建待确认',
+                      summary: '构建产物 ~/dist/app.zip 已生成，请确认发布？',
+                      last_activity_at: 1700000000000
+                    },
+                    {
+                      session_id: 'ext-2',
+                      title: 'Heartbeat Check',
+                      summary: 'ignored by keyword'
+                    }
+                  ]
+                })
+              }]
+            }
+          }) + '\\n');
+        }
+      });
+    `
+    await writeFile(mockServerPath, mockServerScript, 'utf8')
+
+    const config: McpSourceConfig = {
+      enabled: true,
+      transport: 'stdio',
+      commandLine: `${JSON.stringify(process.execPath)} ${JSON.stringify(mockServerPath)}`,
+      url: '',
+      limit: 10
+    }
+
+    const tools = await listTools(config, 5000)
+    assert.deepEqual(tools, ['read_session', 'search_sessions'])
+
+    const settings: InboxSettings = {
+      ...defaultSettings(),
+      sourceMode: 'mcp',
+      excludeTitleKeywords: ['heartbeat'],
+      mcp: config
+    }
+    const items = await scanMcpSource(config, settings, 5000, 1700001800000)
+    assert.equal(items.length, 1)
+    assert.equal(items[0].key, 'mcp:ext-1')
+    assert.equal(items[0].source, 'external')
+    assert.deepEqual(items[0].files, ['~/dist/app.zip'])
+    assert.equal(items[0].silence_minutes, 30)
+  })
+})
+
+test('mcpClient HTTP supports JSON and SSE responses with bearer auth', async () => {
+  let receivedAuth = ''
+  const server = http.createServer((req, res) => {
+    receivedAuth = String(req.headers.authorization || '')
+    let body = ''
+    req.on('data', (chunk) => {
+      body += chunk
+    })
+    req.on('end', () => {
+      const msg = JSON.parse(body) as { id?: number; method: string }
+      if (msg.method === 'notifications/initialized') {
+        res.writeHead(202)
+        res.end()
+        return
       }
-    });
-  `
+      if (msg.method === 'initialize') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'mcp-session-id': 'http-sess-1'
+        })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: '2024-11-05', capabilities: {} }
+          })
+        )
+        return
+      }
+      if (msg.method === 'tools/list') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.end(
+          `event: message\ndata: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { tools: [{ name: 'list_sessions' }] }
+          })}\n\n`
+        )
+        return
+      }
+      if (msg.method === 'tools/call') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.end(
+          `event: message\ndata: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessions: [
+                {
+                  id: 'http-1',
+                  title: '远程会话待确认',
+                  summary: '请审阅 ~/docs/spec.md',
+                  last_activity_at: 1700000000000
+                }
+              ]
+            }
+          })}\n\n`
+        )
+      }
+    })
+  })
 
-  const config: McpSourceConfig = {
-    enabled: true,
-    command: process.execPath,
-    args: ['-e', mockServerScript],
-    searchToolName: 'search_sessions',
-    searchQuery: 'session',
-    limit: 10
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address() as { port: number }
+
+  try {
+    const config: McpSourceConfig = {
+      enabled: true,
+      transport: 'http',
+      commandLine: '',
+      url: `http://127.0.0.1:${address.port}/mcp`,
+      headers: 'token-123',
+      limit: 20
+    }
+    const tools = await listTools(config, 5000)
+    assert.deepEqual(tools, ['list_sessions'])
+    assert.equal(receivedAuth, 'Bearer token-123')
+
+    const items = await scanMcpSource(config, defaultSettings(), 5000, 1700001800000)
+    assert.equal(items.length, 1)
+    assert.equal(items[0].key, 'mcp:http-1')
+    assert.equal(items[0].source, 'external')
+    assert.deepEqual(items[0].files, ['~/docs/spec.md'])
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
   }
-
-  const tools = await listTools(config, 5000)
-  assert.deepEqual(tools, ['search_sessions', 'read_session'])
-
-  const settings: InboxSettings = {
-    ...defaultSettings(),
-    sourceMode: 'mcp',
-    excludeTitleKeywords: ['heartbeat'],
-    mcp: config
-  }
-  const items = await scanMcpSource(config, settings, 5000, 1700001800000)
-  assert.equal(items.length, 1)
-  assert.equal(items[0].key, 'mcp:ext-1')
-  assert.equal(items[0].source, 'external')
-  assert.deepEqual(items[0].files, ['~/dist/app.zip'])
-  assert.equal(items[0].silence_minutes, 30)
 })
 
 test('listTickets handles missing file and sorts all tickets descending by last_activity_at', async () => {
@@ -391,9 +583,10 @@ test('getSettings, saveSettings, testMcp, and runScan work across native and mcp
         }
       ],
       testMcp: async (cfg) => ({
-        ok: Boolean(cfg.command),
-        tools: cfg.command ? ['search_sessions'] : [],
-        message: cfg.command ? '连接成功，发现 1 个工具' : 'MCP 启动命令不能为空'
+        ok: Boolean(cfg.commandLine || cfg.url),
+        tools: cfg.commandLine || cfg.url ? ['search_sessions'] : [],
+        selectedTool: 'search_sessions',
+        message: '连接成功，发现 1 个工具（将自动使用 search_sessions）'
       })
     })
 
@@ -402,12 +595,11 @@ test('getSettings, saveSettings, testMcp, and runScan work across native and mcp
       { host: mockHost() }
     )
 
-    // Default settings
     const initialSettings = await worker.request('inbox.getSettings')
     assert.equal(initialSettings.sourceMode, 'orca_native')
-    assert.equal(initialSettings.mcp.command, '')
+    assert.equal(initialSettings.mcp.transport, 'stdio')
+    assert.equal(initialSettings.mcp.commandLine, '')
 
-    // Save 'both' mode with mcp command
     const saved = await worker.request('inbox.saveSettings', {
       ...initialSettings,
       sourceMode: 'both',
@@ -415,7 +607,8 @@ test('getSettings, saveSettings, testMcp, and runScan work across native and mcp
       mcp: {
         ...initialSettings.mcp,
         enabled: true,
-        command: '/usr/local/bin/mock-mcp'
+        transport: 'stdio',
+        commandLine: '/usr/local/bin/mock-mcp --stdio'
       }
     })
     assert.equal(saved.ok, true)
@@ -423,7 +616,7 @@ test('getSettings, saveSettings, testMcp, and runScan work across native and mcp
 
     const reloaded = await worker.request('inbox.getSettings')
     assert.equal(reloaded.silenceMinutes, 15)
-    assert.equal(reloaded.mcp.command, '/usr/local/bin/mock-mcp')
+    assert.equal(reloaded.mcp.commandLine, '/usr/local/bin/mock-mcp --stdio')
 
     const testRes = await worker.request('inbox.testMcp', reloaded.mcp)
     assert.equal(testRes.ok, true)
@@ -518,7 +711,6 @@ test('sendReply, updateStatus, and runScan deduplicate tickets and emit inbox.ch
       { host: mockHost() }
     )
 
-    // 1. Original bot_chat reply
     const reply1 = await worker.request('inbox.sendReply', {
       key: 'bot_chat:BotAlpha:c1',
       targetBot: '__original__',
@@ -542,7 +734,6 @@ test('sendReply, updateStatus, and runScan deduplicate tickets and emit inbox.ch
       '确认发布'
     ])
 
-    // 2. Worktree reply with specific targetBot handoff
     const reply2 = await worker.request('inbox.sendReply', {
       key: 'worktree:wt1',
       targetBot: 'BotBeta',
@@ -553,7 +744,6 @@ test('sendReply, updateStatus, and runScan deduplicate tickets and emit inbox.ch
     assert.equal(orcaCalls[1][3], 'bot:BotBeta')
     assert.equal(orcaCalls[1][5], 'handoff')
 
-    // 3. Update status to snoozed then pending, then test clipboard fallback
     const upd1 = await worker.request('inbox.updateStatus', {
       key: 'worktree:wt1',
       status: 'snoozed'
@@ -573,7 +763,6 @@ test('sendReply, updateStatus, and runScan deduplicate tickets and emit inbox.ch
     assert.equal(replyClip.mode, 'clipboard')
     assert.deepEqual(copied, ['继续执行'])
 
-    // 4. Scan deduplicates existing done ticket and adds new pending ticket
     const scanRes = await worker.request('inbox.runScan')
     assert.equal(scanRes.ok, true)
     assert.equal(scanRes.added, 1)

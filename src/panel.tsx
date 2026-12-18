@@ -418,11 +418,11 @@ export default function Panel() {
             />
 
             <Field
-              label="多久没回复算待办（分钟）"
+              label="待办延时（分钟）"
               description="Agent 发出最后一条消息后超过该时间未继续，即收入待办"
             >
               <Input
-                label="多久没回复算待办（分钟）"
+                label="待办延时（分钟）"
                 labelHidden
                 value={settingsForm.silenceMinutes}
                 placeholder="20"

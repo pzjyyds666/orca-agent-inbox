@@ -178,7 +178,7 @@ test('switches to standalone settings page, hides ticket list, supports stdio/ht
   assert.equal(view.find({ label: '工单分类' }), null)
   assert.equal(view.find({ text: '日报待审阅' }), null)
   assert.ok(view.find({ label: '数据源模式' }))
-  assert.ok(view.find({ label: '多久没回复算待办（分钟）' }))
+  assert.ok(view.find({ label: '待办延时（分钟）' }))
   assert.ok(view.find({ label: '只看最近几小时的对话' }))
   assert.ok(view.find({ label: '忽略包含这些词的会话（中英文逗号分隔）' }))
 

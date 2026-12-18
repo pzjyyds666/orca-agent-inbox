@@ -1,6 +1,6 @@
 {
   "manifestVersion": 2,
-  "id": "orca-agent-inbox",
+  "id": "agent-inbox",
   "name": "Agent 收件箱",
   "version": "0.1.0",
   "description": "统一收件箱：集中处理 Orca Bot、工作区与外部会话的待阅文件与待回复工单。",
@@ -13,7 +13,7 @@
   "contributes": {
     "panels": [
       {
-        "id": "orca-agent-inbox",
+        "id": "agent-inbox",
         "title": "Agent 收件箱",
         "icon": "blocks",
         "entry": "src/panel.tsx",

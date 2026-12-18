@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agent-inbox",
   "name": "Agent 收件箱",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "统一收件箱：集中处理 Orca Bot、工作区与外部会话的待阅文件与待回复工单。",
   "engines": {
     "orca": ">=1.4.247"

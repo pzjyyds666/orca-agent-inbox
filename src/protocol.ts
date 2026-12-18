@@ -1,25 +1,16 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-export type TicketSource = 'bot_chat' | 'worktree' | 'external'
+export type TicketSource = 'bot_chat' | 'worktree' | 'external' | 'orca' | 'magpie'
 export type TicketReason = 'file' | 'question' | 'file_and_question'
 export type TicketStatus = 'pending' | 'done' | 'snoozed' | 'ignored'
-export type DataSourceMode = 'orca_native' | 'mcp' | 'both'
-export type McpTransport = 'stdio' | 'http'
-
-export interface McpSourceConfig {
-  enabled: boolean
-  transport: McpTransport
-  commandLine: string
-  url: string
-  headers?: string
-  limit: number
-}
 
 export interface InboxSettings {
-  sourceMode: DataSourceMode
   silenceMinutes: number
   activeWindowHours: number
   excludeTitleKeywords: string[]
-  mcp: McpSourceConfig
+  patrolAgent: string
+  sampleLimit: number
+  patrolTimeoutSeconds: number
+  magpieBin: string
 }
 
 export interface SaveSettingsResult {
@@ -28,16 +19,23 @@ export interface SaveSettingsResult {
   message?: string
 }
 
-export interface TestMcpResult {
+export interface AgentOption {
+  id: string
+  name: string
+  default: boolean
+  supported: boolean
+}
+
+export interface ListAgentsResult {
   ok: boolean
-  tools: string[]
-  selectedTool?: string | null
-  message: string
+  agents: AgentOption[]
+  message?: string
 }
 
 export interface InboxTicket {
   key: string
   source: TicketSource
+  agent?: string | null
   bot: string | null
   chat_id?: string | null
   session_id?: string | null
@@ -112,10 +110,21 @@ export interface UpdateStatusResult {
   message?: string
 }
 
+export interface DeleteTicketInput {
+  key: string
+}
+
+export interface DeleteTicketResult {
+  ok: boolean
+  message?: string
+}
+
 export interface RunScanResult {
   ok: boolean
-  added: number
-  total: number
+  added?: number
+  updated?: number
+  candidates?: number
+  total?: number
   message: string
 }
 
@@ -129,14 +138,16 @@ declare module 'orca' {
     'inbox.sendReply': { input: SendReplyInput; output: SendReplyResult }
     /** Updates a ticket status (done, snoozed, pending, ignored). */
     'inbox.updateStatus': { input: UpdateStatusInput; output: UpdateStatusResult }
-    /** Runs configured data source scan (Orca native and/or MCP) and upserts new candidates into tickets.json. */
+    /** Deletes a ticket from tickets.json. */
+    'inbox.deleteTicket': { input: DeleteTicketInput; output: DeleteTicketResult }
+    /** Runs the patrol script (manual trigger) which samples sessions, asks the selected agent, and upserts tickets. */
     'inbox.runScan': { output: RunScanResult }
     /** Reads inbox settings from ~/.orca/inbox/settings.json. */
     'inbox.getSettings': { output: InboxSettings }
     /** Persists inbox settings to ~/.orca/inbox/settings.json. */
     'inbox.saveSettings': { input: InboxSettings; output: SaveSettingsResult }
-    /** Tests an MCP server (stdio or http) with initialize + tools/list. */
-    'inbox.testMcp': { input: McpSourceConfig; output: TestMcpResult }
+    /** Lists installed Orca agents that can run the patrol judgement. */
+    'inbox.listAgents': { output: ListAgentsResult }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel after tickets.json changes. */

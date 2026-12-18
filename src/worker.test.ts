@@ -1,21 +1,11 @@
-// Tests src/worker.ts, src/scanner.ts, and src/mcpClient.ts with generic fixtures and stdio/http mocks.
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
-import http from 'node:http'
+// Tests src/worker.ts with generic fixtures and mocked deps.
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import {
-  buildDefaultToolArgs,
-  listTools,
-  resolveMcpTarget,
-  scanMcpSource,
-  selectSessionTool,
-  splitCommandLine
-} from './mcpClient'
-import type { InboxSettings, McpSourceConfig, TicketsFile } from './protocol'
-import { extractFilePaths, scanOrcaNative, SEARCH_DISABLED_MESSAGE } from './scanner'
-import { activateWithDeps, defaultSettings, parseBotListOutput, type WorkerDeps } from './worker'
+import type { InboxSettings, TicketsFile } from './protocol'
+import { activateWithDeps, defaultPatrolScriptPath, defaultSettings, parseBotListOutput, normalizeSettings, type WorkerDeps } from './worker'
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'orca-agent-inbox-test-'))
@@ -31,16 +21,12 @@ function makeTestDeps(dir: string, overrides: Partial<WorkerDeps> = {}): WorkerD
     ticketsPath: path.join(dir, 'tickets.json'),
     settingsPath: path.join(dir, 'settings.json'),
     execOrca: async () => ({ stdout: '{}', stderr: '' }),
+    execPatrol: async () => ({
+      stdout: JSON.stringify({ ok: true, message: '巡检完成：暂无新工单' }),
+      stderr: ''
+    }),
     openPath: async () => {},
     copyToClipboard: async () => {},
-    scanOrcaNative: async () => ({ ok: true, candidates: [] }),
-    scanMcp: async () => [],
-    testMcp: async () => ({
-      ok: true,
-      tools: ['search_sessions'],
-      selectedTool: 'search_sessions',
-      message: '连接成功，发现 1 个工具（将自动使用 search_sessions）'
-    }),
     ...overrides
   }
 }
@@ -51,412 +37,47 @@ test('parseBotListOutput parses both JSON and plain text formats', () => {
     result: {
       bots: [
         { name: 'BotAlpha', agent: 'claude', paused: false },
-        { name: 'BotBeta', agent: 'antigravity', paused: false },
-        { name: 'BotGamma', agent: 'codebuddy', paused: false }
+        { name: 'BotBeta', agent: 'antigravity', paused: false }
       ]
     }
   })
   assert.deepEqual(
     parseBotListOutput(jsonOut).map((b) => `${b.name}:${b.agent}`),
-    ['BotAlpha:claude', 'BotBeta:antigravity', 'BotGamma:codebuddy']
+    ['BotAlpha:claude', 'BotBeta:antigravity']
   )
 
-  const textOut = [
-    '"bot:BotAlpha" (claude)  id address: bot:1',
-    'bot:BotBeta (antigravity)  id address: bot:2',
-    '"bot:BotGamma" (opencode)  id address: bot:3'
-  ].join('\n')
+  const textOut = '"bot:BotAlpha" (claude)\n"bot:BotBeta" (antigravity)\n'
   assert.deepEqual(
     parseBotListOutput(textOut).map((b) => `${b.name}:${b.agent}`),
-    ['BotAlpha:claude', 'BotBeta:antigravity', 'BotGamma:opencode']
+    ['BotAlpha:claude', 'BotBeta:antigravity']
   )
 })
 
-test('extractFilePaths dynamically matches homeDir, tilde, and file:// URLs', () => {
-  const fakeHome = '/home/tester'
-  const text = [
-    '报告已生成：file:///workspace/demo/report.md，',
-    '草稿在 ~/docs/draft.md。',
-    '日志位于 /home/tester/logs/run.log。'
-  ].join(' ')
-  const files = extractFilePaths(text, fakeHome)
-  assert.deepEqual(files, [
-    '/workspace/demo/report.md',
-    '~/docs/draft.md',
-    '/home/tester/logs/run.log'
-  ])
-})
+test('defaultSettings/normalizeSettings keep new patrol fields and clamp values', () => {
+  const base = defaultSettings()
+  assert.equal(base.sampleLimit, 50)
+  assert.ok(defaultPatrolScriptPath().endsWith('/scripts/patrol.py'))
 
-test('splitCommandLine and resolveMcpTarget parse one-line commands and JSON snippets', () => {
-  assert.deepEqual(
-    splitCommandLine('"/path/with spaces/mcp-server" --flag \'hello world\' --port 3000'),
-    ['/path/with spaces/mcp-server', '--flag', 'hello world', '--port', '3000']
-  )
+  const normalized = normalizeSettings({
+    silenceMinutes: 15,
+    activeWindowHours: 24,
+    excludeTitleKeywords: ['巡检', ' patrol '],
+    patrolAgent: ' claude ',
+    sampleLimit: 10,
+    patrolTimeoutSeconds: 90,
+    magpieBin: ' /usr/local/bin/magpie '
+  } as Partial<InboxSettings>)
+  assert.equal(normalized.silenceMinutes, 15)
+  assert.equal(normalized.activeWindowHours, 24)
+  assert.deepEqual(normalized.excludeTitleKeywords, ['巡检', 'patrol'])
+  assert.equal(normalized.patrolAgent, 'claude')
+  assert.equal(normalized.sampleLimit, 10)
+  assert.equal(normalized.patrolTimeoutSeconds, 90)
+  assert.equal(normalized.magpieBin, '/usr/local/bin/magpie')
 
-  const fromLine = resolveMcpTarget({
-    enabled: true,
-    transport: 'stdio',
-    commandLine: '/usr/local/bin/demo-mcp --stdio',
-    url: '',
-    limit: 20
-  })
-  assert.deepEqual(fromLine, {
-    transport: 'stdio',
-    command: '/usr/local/bin/demo-mcp',
-    args: ['--stdio']
-  })
-
-  const fromJson = resolveMcpTarget({
-    enabled: true,
-    transport: 'stdio',
-    commandLine: JSON.stringify({
-      mcpServers: {
-        sessions: { command: 'npx', args: ['-y', '@demo/session-mcp'] }
-      }
-    }),
-    url: '',
-    limit: 20
-  })
-  assert.deepEqual(fromJson, {
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@demo/session-mcp']
-  })
-
-  const fromHttpJson = resolveMcpTarget({
-    enabled: true,
-    transport: 'stdio',
-    commandLine: JSON.stringify({ url: 'http://127.0.0.1:4100/mcp' }),
-    url: '',
-    headers: 'my-secret-token',
-    limit: 20
-  })
-  assert.deepEqual(fromHttpJson, {
-    transport: 'http',
-    url: 'http://127.0.0.1:4100/mcp',
-    headers: { Authorization: 'Bearer my-secret-token' }
-  })
-})
-
-test('selectSessionTool and buildDefaultToolArgs auto-detect tool and required schema fields', () => {
-  const tools = [
-    { name: 'ping' },
-    {
-      name: 'list_sessions',
-      inputSchema: {
-        properties: {
-          limit: { type: 'number' },
-          query: { type: 'string' }
-        },
-        required: ['query']
-      }
-    }
-  ]
-  const selected = selectSessionTool(tools)
-  assert.equal(selected?.name, 'list_sessions')
-  assert.deepEqual(buildDefaultToolArgs(selected!, 15), {
-    limit: 15,
-    query: ' '
-  })
-})
-
-test('scanOrcaNative returns clear notice when orca search index-status is disabled', async () => {
-  const calls: string[][] = []
-  const execOrca: WorkerDeps['execOrca'] = async (args) => {
-    calls.push(args)
-    if (args[0] === 'search' && args.includes('--index-status')) {
-      return {
-        stdout: JSON.stringify({ ok: true, result: { enabled: false } }),
-        stderr: ''
-      }
-    }
-    throw new Error(`Unexpected command: ${args.join(' ')}`)
-  }
-
-  const res = await scanOrcaNative(execOrca, defaultSettings())
-  assert.equal(res.ok, false)
-  assert.deepEqual(res.candidates, [])
-  assert.equal(res.message, SEARCH_DISABLED_MESSAGE)
-  assert.deepEqual(calls, [['search', '--index-status', '--json']])
-})
-
-test('scanOrcaNative queries orca search --json when enabled and normalizes hits', async () => {
-  const nowMs = 1_700_000_000_000
-  const fakeHome = '/home/tester'
-  const settings: InboxSettings = {
-    ...defaultSettings(),
-    silenceMinutes: 20,
-    activeWindowHours: 48,
-    excludeTitleKeywords: ['patrol', 'heartbeat']
-  }
-
-  const calls: string[][] = []
-  const execOrca: WorkerDeps['execOrca'] = async (args) => {
-    calls.push(args)
-    if (args[0] === 'search' && args.includes('--index-status')) {
-      return {
-        stdout: JSON.stringify({ ok: true, result: { enabled: true } }),
-        stderr: ''
-      }
-    }
-    if (args[0] === 'search') {
-      return {
-        stdout: JSON.stringify({
-          ok: true,
-          result: {
-            hits: [
-              {
-                sessionId: 'sess-wt-1',
-                agent: 'claude',
-                title: '周报审阅',
-                workspacePath: '/workspace/demo',
-                updatedAt: nowMs - 30 * 60_000,
-                snippet: '已生成报告 ~/reports/weekly.md，请确认是否发送？'
-              },
-              {
-                sessionId: 'sess-ext-2',
-                agent: 'codex',
-                title: '全局架构确认',
-                updatedAt: nowMs - 25 * 60_000,
-                snippet: '文档已保存 /home/tester/docs/arch.md，是否继续？'
-              },
-              {
-                sessionId: 'sess-excluded',
-                agent: 'claude',
-                title: 'Daily Patrol Job',
-                updatedAt: nowMs - 40 * 60_000,
-                snippet: '是否继续？'
-              },
-              {
-                sessionId: 'sess-too-recent',
-                agent: 'claude',
-                title: '刚发的会话',
-                updatedAt: nowMs - 5 * 60_000,
-                snippet: '是否继续？'
-              },
-              {
-                sessionId: 'sess-too-old',
-                agent: 'claude',
-                title: '三天前的会话',
-                updatedAt: nowMs - 72 * 3600_000,
-                snippet: '是否继续？'
-              },
-              {
-                sessionId: 'sess-no-signal',
-                agent: 'claude',
-                title: '普通闲聊',
-                updatedAt: nowMs - 30 * 60_000,
-                snippet: '好的，明白了。'
-              }
-            ]
-          }
-        }),
-        stderr: ''
-      }
-    }
-    return { stdout: '{}', stderr: '' }
-  }
-
-  const res = await scanOrcaNative(execOrca, settings, nowMs, fakeHome)
-  assert.equal(res.ok, true)
-  assert.equal(res.candidates.length, 2)
-  assert.equal(calls[1][0], 'search')
-  assert.ok(calls[1].includes('--sort'))
-  assert.ok(calls[1].includes('newest'))
-
-  const wtCandidate = res.candidates.find((c) => c.key === 'orca_search:sess-wt-1')
-  assert.ok(wtCandidate)
-  assert.equal(wtCandidate?.source, 'worktree')
-  assert.equal(wtCandidate?.workspace_path, '/workspace/demo')
-  assert.equal(wtCandidate?.reason, 'file_and_question')
-  assert.deepEqual(wtCandidate?.files, ['~/reports/weekly.md'])
-  assert.equal(wtCandidate?.silence_minutes, 30)
-
-  const extCandidate = res.candidates.find((c) => c.key === 'orca_search:sess-ext-2')
-  assert.ok(extCandidate)
-  assert.equal(extCandidate?.source, 'external')
-  assert.equal(extCandidate?.workspace_path, null)
-  assert.deepEqual(extCandidate?.files, ['/home/tester/docs/arch.md'])
-})
-
-test('mcpClient STDIO auto-detects session tool, fills schema args, and normalizes sessions', async () => {
-  await withTempDir(async (dir) => {
-    const mockServerPath = path.join(dir, 'mock-mcp-server.cjs')
-    const mockServerScript = `
-      const readline = require('node:readline');
-      const rl = readline.createInterface({ input: process.stdin });
-      rl.on('line', (line) => {
-        if (!line.trim()) return;
-        const msg = JSON.parse(line);
-        if (msg.method === 'initialize') {
-          process.stdout.write(JSON.stringify({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'mock-mcp', version: '1.0.0' } }
-          }) + '\\n');
-        } else if (msg.method === 'tools/list') {
-          process.stdout.write(JSON.stringify({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: {
-              tools: [
-                { name: 'read_session' },
-                {
-                  name: 'search_sessions',
-                  inputSchema: {
-                    properties: { query: { type: 'string' }, limit: { type: 'number' } },
-                    required: ['query']
-                  }
-                }
-              ]
-            }
-          }) + '\\n');
-        } else if (msg.method === 'tools/call') {
-          if (msg.params.name !== 'search_sessions' || typeof msg.params.arguments.query !== 'string') {
-            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'invalid params' } }) + '\\n');
-            return;
-          }
-          process.stdout.write(JSON.stringify({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: {
-              content: [{
-                type: 'text',
-                text: JSON.stringify({
-                  sessions: [
-                    {
-                      session_id: 'ext-1',
-                      title: '外部构建待确认',
-                      summary: '构建产物 ~/dist/app.zip 已生成，请确认发布？',
-                      last_activity_at: 1700000000000
-                    },
-                    {
-                      session_id: 'ext-2',
-                      title: 'Heartbeat Check',
-                      summary: 'ignored by keyword'
-                    }
-                  ]
-                })
-              }]
-            }
-          }) + '\\n');
-        }
-      });
-    `
-    await writeFile(mockServerPath, mockServerScript, 'utf8')
-
-    const config: McpSourceConfig = {
-      enabled: true,
-      transport: 'stdio',
-      commandLine: `${JSON.stringify(process.execPath)} ${JSON.stringify(mockServerPath)}`,
-      url: '',
-      limit: 10
-    }
-
-    const tools = await listTools(config, 5000)
-    assert.deepEqual(tools, ['read_session', 'search_sessions'])
-
-    const settings: InboxSettings = {
-      ...defaultSettings(),
-      sourceMode: 'mcp',
-      excludeTitleKeywords: ['heartbeat'],
-      mcp: config
-    }
-    const items = await scanMcpSource(config, settings, 5000, 1700001800000)
-    assert.equal(items.length, 1)
-    assert.equal(items[0].key, 'mcp:ext-1')
-    assert.equal(items[0].source, 'external')
-    assert.deepEqual(items[0].files, ['~/dist/app.zip'])
-    assert.equal(items[0].silence_minutes, 30)
-  })
-})
-
-test('mcpClient HTTP supports JSON and SSE responses with bearer auth', async () => {
-  let receivedAuth = ''
-  const server = http.createServer((req, res) => {
-    receivedAuth = String(req.headers.authorization || '')
-    let body = ''
-    req.on('data', (chunk) => {
-      body += chunk
-    })
-    req.on('end', () => {
-      const msg = JSON.parse(body) as { id?: number; method: string }
-      if (msg.method === 'notifications/initialized') {
-        res.writeHead(202)
-        res.end()
-        return
-      }
-      if (msg.method === 'initialize') {
-        res.writeHead(200, {
-          'Content-Type': 'application/json',
-          'mcp-session-id': 'http-sess-1'
-        })
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: { protocolVersion: '2024-11-05', capabilities: {} }
-          })
-        )
-        return
-      }
-      if (msg.method === 'tools/list') {
-        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
-        res.end(
-          `event: message\ndata: ${JSON.stringify({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: { tools: [{ name: 'list_sessions' }] }
-          })}\n\n`
-        )
-        return
-      }
-      if (msg.method === 'tools/call') {
-        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
-        res.end(
-          `event: message\ndata: ${JSON.stringify({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: {
-              sessions: [
-                {
-                  id: 'http-1',
-                  title: '远程会话待确认',
-                  summary: '请审阅 ~/docs/spec.md',
-                  last_activity_at: 1700000000000
-                }
-              ]
-            }
-          })}\n\n`
-        )
-      }
-    })
-  })
-
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const address = server.address() as { port: number }
-
-  try {
-    const config: McpSourceConfig = {
-      enabled: true,
-      transport: 'http',
-      commandLine: '',
-      url: `http://127.0.0.1:${address.port}/mcp`,
-      headers: 'token-123',
-      limit: 20
-    }
-    const tools = await listTools(config, 5000)
-    assert.deepEqual(tools, ['list_sessions'])
-    assert.equal(receivedAuth, 'Bearer token-123')
-
-    const items = await scanMcpSource(config, defaultSettings(), 5000, 1700001800000)
-    assert.equal(items.length, 1)
-    assert.equal(items[0].key, 'mcp:http-1')
-    assert.equal(items[0].source, 'external')
-    assert.deepEqual(items[0].files, ['~/docs/spec.md'])
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()))
-  }
+  const bad = normalizeSettings({ silenceMinutes: -1, sampleLimit: 0 } as Partial<InboxSettings>)
+  assert.equal(bad.silenceMinutes, 20)
+  assert.equal(bad.sampleLimit, 50)
 })
 
 test('listTickets handles missing file and sorts all tickets descending by last_activity_at', async () => {
@@ -480,13 +101,14 @@ test('listTickets handles missing file and sorts all tickets descending by last_
     assert.deepEqual(emptyRes.bots, [{ name: 'BotAlpha', agent: 'claude', paused: undefined, specialty: undefined }])
 
     const tickets: TicketsFile['tickets'] = {}
-    for (let i = 0; i < 12; i++) {
-      const key = `bot_chat:BotAlpha:chat_${i}`
+    for (let i = 0; i < 6; i++) {
+      const key = `session:session_${i}`
       tickets[key] = {
         key,
-        source: 'bot_chat',
-        bot: 'BotAlpha',
-        chat_id: `chat_${i}`,
+        source: 'orca',
+        agent: 'codebuddy',
+        bot: null,
+        session_id: `session_${i}`,
         title: `工单 ${i}`,
         summary: `摘要 ${i}`,
         reason: 'question',
@@ -500,9 +122,9 @@ test('listTickets handles missing file and sorts all tickets descending by last_
     await writeFile(ticketsPath, JSON.stringify({ version: 1, updated_at: null, tickets }), 'utf8')
 
     const populatedRes = await worker.request('inbox.listTickets')
-    assert.equal(populatedRes.tickets.length, 12)
-    assert.equal(populatedRes.tickets[0].key, 'bot_chat:BotAlpha:chat_11')
-    assert.equal(populatedRes.tickets[11].key, 'bot_chat:BotAlpha:chat_0')
+    assert.equal(populatedRes.tickets.length, 6)
+    assert.equal(populatedRes.tickets[0].key, 'session:session_5')
+    assert.equal(populatedRes.tickets[5].key, 'session:session_0')
     await worker.deactivate()
   })
 })
@@ -545,234 +167,177 @@ test('openFile opens existing file and falls back to parent directory when trunc
   })
 })
 
-test('getSettings, saveSettings, testMcp, and runScan work across native and mcp modes', async () => {
+test('getSettings and saveSettings persist the new settings schema', async () => {
   await withTempDir(async (dir) => {
-    const deps = makeTestDeps(dir, {
-      scanOrcaNative: async () => ({
-        ok: true,
-        candidates: [
-          {
-            key: 'orca_search:n1',
-            source: 'worktree',
-            bot: null,
-            session_id: 'n1',
-            workspace_path: '/workspace/demo',
-            title: '原生工单',
-            summary: '原生扫描发现待处理项',
-            files: ['/workspace/demo/native.md'],
-            last_activity_at: 5000,
-            silence_minutes: 25
-          }
-        ]
-      }),
-      scanMcp: async () => [
-        {
-          key: 'mcp:m1',
-          source: 'external',
-          bot: null,
-          session_id: 'm1',
-          title: 'MCP 工单',
-          summary: 'MCP 扫描发现待处理项',
-          files: ['/workspace/demo/mcp.md'],
-          last_activity_at: 6000,
-          silence_minutes: 30
-        }
-      ],
-      testMcp: async (cfg) => ({
-        ok: Boolean(cfg.commandLine || cfg.url),
-        tools: cfg.commandLine || cfg.url ? ['search_sessions'] : [],
-        selectedTool: 'search_sessions',
-        message: '连接成功，发现 1 个工具（将自动使用 search_sessions）'
-      })
-    })
-
+    const deps = makeTestDeps(dir)
     const worker = await mountWorker(
       { default: (orca: OrcaWorkerApi) => activateWithDeps(orca, deps) },
       { host: mockHost() }
     )
 
-    const initialSettings = await worker.request('inbox.getSettings')
-    assert.equal(initialSettings.sourceMode, 'orca_native')
-    assert.equal(initialSettings.mcp.transport, 'stdio')
-    assert.equal(initialSettings.mcp.commandLine, '')
+    const initial = await worker.request('inbox.getSettings')
+    assert.equal(initial.silenceMinutes, 20)
+    assert.equal(initial.sampleLimit, 50)
 
     const saved = await worker.request('inbox.saveSettings', {
-      ...initialSettings,
-      sourceMode: 'both',
       silenceMinutes: 15,
-      mcp: {
-        ...initialSettings.mcp,
-        enabled: true,
-        transport: 'stdio',
-        commandLine: '/usr/local/bin/mock-mcp --stdio'
-      }
+      activeWindowHours: 24,
+      excludeTitleKeywords: ['巡检', 'patrol'],
+      patrolAgent: 'claude',
+      sampleLimit: 30,
+      patrolTimeoutSeconds: 120,
+      magpieBin: ''
     })
     assert.equal(saved.ok, true)
-    assert.equal(saved.settings.sourceMode, 'both')
+    assert.equal(saved.settings.patrolAgent, 'claude')
+    assert.equal(saved.settings.sampleLimit, 30)
 
-    const reloaded = await worker.request('inbox.getSettings')
-    assert.equal(reloaded.silenceMinutes, 15)
-    assert.equal(reloaded.mcp.commandLine, '/usr/local/bin/mock-mcp --stdio')
-
-    const testRes = await worker.request('inbox.testMcp', reloaded.mcp)
-    assert.equal(testRes.ok, true)
-    assert.deepEqual(testRes.tools, ['search_sessions'])
-
-    const scanRes = await worker.request('inbox.runScan')
-    assert.equal(scanRes.ok, true)
-    assert.equal(scanRes.added, 2)
-    assert.equal(scanRes.total, 2)
-
-    const list = await worker.request('inbox.listTickets')
-    assert.equal(list.tickets[0].key, 'mcp:m1')
-    assert.equal(list.tickets[1].key, 'orca_search:n1')
+    const onDisk = JSON.parse(await readFile(deps.settingsPath, 'utf8')) as InboxSettings
+    assert.equal(onDisk.activeWindowHours, 24)
+    assert.equal(onDisk.patrolTimeoutSeconds, 120)
     await worker.deactivate()
   })
 })
 
-test('sendReply, updateStatus, and runScan deduplicate tickets and emit inbox.changed', async () => {
+test('runScan delegates to patrol.py (manual) and surfaces its JSON result', async () => {
   await withTempDir(async (dir) => {
-    const ticketsPath = path.join(dir, 'tickets.json')
-    const orcaCalls: string[][] = []
-    const copied: string[] = []
-
-    const seed: TicketsFile = {
-      version: 1,
-      updated_at: null,
-      tickets: {
-        'bot_chat:BotAlpha:c1': {
-          key: 'bot_chat:BotAlpha:c1',
-          source: 'bot_chat',
-          bot: 'BotAlpha',
-          chat_id: 'c1',
-          title: '日报待确认',
-          summary: '请确认今日日报',
-          reason: 'file_and_question',
-          files: ['/workspace/demo/daily.md'],
-          last_activity_at: 2000,
-          silence_minutes: 45,
-          status: 'pending'
-        },
-        'worktree:wt1': {
-          key: 'worktree:wt1',
-          source: 'worktree',
-          bot: null,
-          workspace_path: '/workspace/demo',
-          title: '重构待确认',
-          summary: '是否继续合并？',
-          reason: 'question',
-          files: [],
-          last_activity_at: 1500,
-          silence_minutes: 25,
-          status: 'pending'
+    const calls: Array<{ script: string; args: string[]; timeout: number }> = []
+    const deps = makeTestDeps(dir, {
+      execPatrol: async (script, args, timeout) => {
+        calls.push({ script, args, timeout })
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            added: 2,
+            updated: 1,
+            candidates: 5,
+            total: 3,
+            message: '巡检完成：新增 2 条工单（候选 5 条）'
+          }),
+          stderr: ''
         }
       }
-    }
-    await writeFile(ticketsPath, JSON.stringify(seed), 'utf8')
+    })
+    const worker = await mountWorker(
+      { default: (orca: OrcaWorkerApi) => activateWithDeps(orca, deps) },
+      { host: mockHost() }
+    )
 
+    const res = await worker.request('inbox.runScan')
+    assert.equal(res.ok, true)
+    assert.equal(res.added, 2)
+    assert.equal(res.updated, 1)
+    assert.equal(res.candidates, 5)
+    assert.equal(res.total, 3)
+    assert.equal(res.message, '巡检完成：新增 2 条工单（候选 5 条）')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].script, defaultPatrolScriptPath())
+    assert.deepEqual(calls[0].args, ['run', '--trigger', 'manual', '--json'])
+    assert.ok(calls[0].timeout >= 60000)
+    await worker.deactivate()
+  })
+})
+
+test('runScan surfaces patrol failure JSON from a non-zero exit', async () => {
+  await withTempDir(async (dir) => {
     const deps = makeTestDeps(dir, {
-      ticketsPath,
-      execOrca: async (args) => {
-        orcaCalls.push(args)
-        return { stdout: '{}', stderr: '' }
-      },
-      copyToClipboard: async (text) => {
-        copied.push(text)
-      },
-      scanOrcaNative: async () => ({
-        ok: true,
-        candidates: [
-          {
-            key: 'bot_chat:BotAlpha:c1',
-            source: 'bot_chat',
-            bot: 'BotAlpha',
-            title: '日报待确认',
-            last_activity_at: 3000,
-            silence_minutes: 10
-          },
-          {
-            key: 'orca_search:c2',
-            source: 'worktree',
-            bot: null,
-            session_id: 'c2',
-            workspace_path: '/workspace/demo',
-            title: '新巡检工单',
-            summary: '请审阅新方案',
-            files: ['/workspace/demo/plan.md'],
-            last_activity_at: 4000,
-            silence_minutes: 22
-          }
-        ]
+      execPatrol: async () => {
+        const err = new Error('Command failed') as Error & { stdout?: string; stderr?: string }
+        err.stdout = JSON.stringify({ ok: false, message: 'Orca 会话搜索未开启：请在 Orca 设置开启' })
+        err.stderr = ''
+        throw err
+      }
+    })
+    const worker = await mountWorker(
+      { default: (orca: OrcaWorkerApi) => activateWithDeps(orca, deps) },
+      { host: mockHost() }
+    )
+    const res = await worker.request('inbox.runScan')
+    assert.equal(res.ok, false)
+    assert.equal(res.message, 'Orca 会话搜索未开启：请在 Orca 设置开启')
+    await worker.deactivate()
+  })
+})
+
+test('listAgents returns parsed agents from patrol.py agents', async () => {
+  await withTempDir(async (dir) => {
+    const deps = makeTestDeps(dir, {
+      execPatrol: async () => ({
+        stdout: JSON.stringify({
+          ok: true,
+          agents: [
+            { id: 'claude', name: 'Claude', default: false, supported: true },
+            { id: 'codebuddy', name: 'CodeBuddy', default: true, supported: true },
+            { id: 'trae', name: 'Trae', default: false, supported: false }
+          ]
+        }),
+        stderr: ''
       })
     })
+    const worker = await mountWorker(
+      { default: (orca: OrcaWorkerApi) => activateWithDeps(orca, deps) },
+      { host: mockHost() }
+    )
+    const res = await worker.request('inbox.listAgents')
+    assert.equal(res.ok, true)
+    assert.equal(res.agents.length, 3)
+    assert.equal(res.agents[1].id, 'codebuddy')
+    assert.equal(res.agents[1].default, true)
+    assert.equal(res.agents[2].supported, false)
+    await worker.deactivate()
+  })
+})
+
+test('deleteTicket removes a ticket from tickets.json and updateStatus changes status', async () => {
+  await withTempDir(async (dir) => {
+    const deps = makeTestDeps(dir)
+    const tickets: TicketsFile['tickets'] = {
+      'session:a': {
+        key: 'session:a',
+        source: 'orca',
+        agent: 'claude',
+        bot: null,
+        title: '待办 A',
+        summary: '摘要 A',
+        reason: 'question',
+        files: [],
+        last_activity_at: 2000,
+        silence_minutes: 30,
+        status: 'pending'
+      },
+      'session:b': {
+        key: 'session:b',
+        source: 'magpie',
+        agent: 'codex',
+        bot: null,
+        title: '待办 B',
+        summary: '摘要 B',
+        reason: 'file',
+        files: [],
+        last_activity_at: 1000,
+        silence_minutes: 20,
+        status: 'pending'
+      }
+    }
+    await writeFile(deps.ticketsPath, JSON.stringify({ version: 1, updated_at: null, tickets }), 'utf8')
 
     const worker = await mountWorker(
       { default: (orca: OrcaWorkerApi) => activateWithDeps(orca, deps) },
       { host: mockHost() }
     )
 
-    const reply1 = await worker.request('inbox.sendReply', {
-      key: 'bot_chat:BotAlpha:c1',
-      targetBot: '__original__',
-      replyText: '确认发布'
-    })
-    assert.equal(reply1.ok, true)
-    assert.equal(reply1.mode, 'bot_chat')
-    assert.equal(reply1.ticket?.status, 'done')
-    assert.deepEqual(orcaCalls[0], [
-      'orchestration',
-      'send',
-      '--to',
-      'bot:BotAlpha',
-      '--chat',
-      'c1',
-      '--type',
-      'handoff',
-      '--subject',
-      '主人回复工单: 日报待确认',
-      '--body',
-      '确认发布'
-    ])
+    const upd = await worker.request('inbox.updateStatus', { key: 'session:b', status: 'done' })
+    assert.equal(upd.ok, true)
 
-    const reply2 = await worker.request('inbox.sendReply', {
-      key: 'worktree:wt1',
-      targetBot: 'BotBeta',
-      replyText: '请安排审核'
-    })
-    assert.equal(reply2.ok, true)
-    assert.equal(reply2.mode, 'handoff')
-    assert.equal(orcaCalls[1][3], 'bot:BotBeta')
-    assert.equal(orcaCalls[1][5], 'handoff')
+    const del = await worker.request('inbox.deleteTicket', { key: 'session:a' })
+    assert.equal(del.ok, true)
 
-    const upd1 = await worker.request('inbox.updateStatus', {
-      key: 'worktree:wt1',
-      status: 'snoozed'
-    })
-    assert.equal(upd1.ticket?.status, 'snoozed')
-    const upd2 = await worker.request('inbox.updateStatus', {
-      key: 'worktree:wt1',
-      status: 'pending'
-    })
-    assert.equal(upd2.ticket?.status, 'pending')
+    const missing = await worker.request('inbox.deleteTicket', { key: 'session:missing' })
+    assert.equal(missing.ok, false)
 
-    const replyClip = await worker.request('inbox.sendReply', {
-      key: 'worktree:wt1',
-      targetBot: '__original__',
-      replyText: '继续执行'
-    })
-    assert.equal(replyClip.mode, 'clipboard')
-    assert.deepEqual(copied, ['继续执行'])
-
-    const scanRes = await worker.request('inbox.runScan')
-    assert.equal(scanRes.ok, true)
-    assert.equal(scanRes.added, 1)
-    assert.equal(scanRes.total, 3)
-
-    const finalList = await worker.request('inbox.listTickets')
-    assert.equal(finalList.tickets[0].key, 'orca_search:c2')
-    const doneTicket = finalList.tickets.find((t) => t.key === 'bot_chat:BotAlpha:c1')
-    assert.equal(doneTicket?.status, 'done')
-    assert.ok(worker.posts.some((p) => p.event === 'inbox.changed'))
+    const saved = JSON.parse(await readFile(deps.ticketsPath, 'utf8')) as TicketsFile
+    assert.equal(saved.tickets['session:a'], undefined)
+    assert.equal(saved.tickets['session:b'].status, 'done')
     await worker.deactivate()
   })
 })

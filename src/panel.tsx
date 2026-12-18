@@ -10,12 +10,12 @@ import {
   EmptyState,
   Field,
   Heading,
+  IconButton,
   Input,
   plugin,
   read,
   Row,
   Select,
-  Separator,
   set,
   Spinner,
   Stack,
@@ -28,56 +28,50 @@ import {
   type Tone
 } from 'orca'
 import type {
+  AgentOption,
   BotInfo,
-  DataSourceMode,
   InboxSettings,
   InboxTicket,
-  McpSourceConfig,
-  McpTransport,
   TicketSource,
   TicketStatus
 } from './protocol'
 
 type NoticeState = { tone: Tone; text: string } | null
-type McpTestState = { tone: Tone; text: string; tools: string[] } | null
 
 interface SettingsFormState {
-  sourceMode: DataSourceMode
   silenceMinutes: string
   activeWindowHours: string
   excludeKeywords: string
-  mcpTransport: McpTransport
-  mcpCommandLine: string
-  mcpUrl: string
-  mcpHeaders: string
-  mcpLimit: string
+  patrolAgent: string
+  sampleLimit: string
+  patrolTimeoutSeconds: string
+  magpieBin: string
 }
+
+// 预览两行 + 省略号：按侧边栏宽度估算的字符预算（每行约 45 个字符 × 2 行）。
+const PREVIEW_MAX_CHARS = 50
 
 function defaultFormState(): SettingsFormState {
   return {
-    sourceMode: 'orca_native',
-    silenceMinutes: '20',
-    activeWindowHours: '48',
-    excludeKeywords: '巡检, patrol, heartbeat',
-    mcpTransport: 'stdio',
-    mcpCommandLine: '',
-    mcpUrl: '',
-    mcpHeaders: '',
-    mcpLimit: '20'
+    silenceMinutes: '',
+    activeWindowHours: '',
+    excludeKeywords: '',
+    patrolAgent: '',
+    sampleLimit: '',
+    patrolTimeoutSeconds: '',
+    magpieBin: ''
   }
 }
 
 function settingsToForm(s: InboxSettings): SettingsFormState {
   return {
-    sourceMode: s.sourceMode,
     silenceMinutes: String(s.silenceMinutes),
     activeWindowHours: String(s.activeWindowHours),
     excludeKeywords: s.excludeTitleKeywords.join(', '),
-    mcpTransport: s.mcp.transport === 'http' ? 'http' : 'stdio',
-    mcpCommandLine: s.mcp.commandLine || '',
-    mcpUrl: s.mcp.url || '',
-    mcpHeaders: s.mcp.headers || '',
-    mcpLimit: String(s.mcp.limit || 20)
+    patrolAgent: s.patrolAgent || '',
+    sampleLimit: String(s.sampleLimit),
+    patrolTimeoutSeconds: String(s.patrolTimeoutSeconds),
+    magpieBin: s.magpieBin || ''
   }
 }
 
@@ -88,28 +82,26 @@ export function parseExcludeKeywords(raw: string): string[] {
     .filter(Boolean)
 }
 
+function parseIntOr(raw: string, fallback: number, min: number): number {
+  const value = Number.parseInt(raw, 10)
+  return Number.isFinite(value) && value >= min ? value : fallback
+}
+
 function formToSettings(form: SettingsFormState): InboxSettings {
-  const silence = Number.parseInt(form.silenceMinutes, 10)
-  const windowHours = Number.parseInt(form.activeWindowHours, 10)
-  const limit = Number.parseInt(form.mcpLimit, 10)
   return {
-    sourceMode: form.sourceMode,
-    silenceMinutes: Number.isFinite(silence) && silence >= 0 ? silence : 20,
-    activeWindowHours: Number.isFinite(windowHours) && windowHours >= 1 ? windowHours : 48,
+    silenceMinutes: parseIntOr(form.silenceMinutes, 20, 0),
+    activeWindowHours: parseIntOr(form.activeWindowHours, 48, 1),
     excludeTitleKeywords: parseExcludeKeywords(form.excludeKeywords),
-    mcp: {
-      enabled: form.sourceMode !== 'orca_native',
-      transport: form.mcpTransport,
-      commandLine: form.mcpCommandLine.trim(),
-      url: form.mcpUrl.trim(),
-      headers: form.mcpHeaders.trim(),
-      limit: Number.isFinite(limit) && limit >= 1 ? limit : 20
-    }
+    patrolAgent: form.patrolAgent.trim(),
+    sampleLimit: parseIntOr(form.sampleLimit, 50, 1),
+    patrolTimeoutSeconds: parseIntOr(form.patrolTimeoutSeconds, 180, 10),
+    magpieBin: form.magpieBin.trim()
   }
 }
 
 const ticketsAtom = atom<InboxTicket[]>([])
 const botsAtom = atom<BotInfo[]>([])
+const agentsAtom = atom<AgentOption[]>([])
 const activeTabAtom = atom<'pending' | 'archived'>('inbox.activeTab', 'pending', { persist: 'plugin' })
 const loadingAtom = atom<boolean>(false)
 const scanningAtom = atom<boolean>(false)
@@ -122,8 +114,6 @@ const expandedAtom = atom<Record<string, boolean>>({})
 const settingsOpenAtom = atom<boolean>(false)
 const settingsFormAtom = atom<SettingsFormState>(defaultFormState())
 const savingSettingsAtom = atom<boolean>(false)
-const testingMcpAtom = atom<boolean>(false)
-const mcpTestResultAtom = atom<McpTestState>(null)
 
 function fileBasename(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/')
@@ -140,6 +130,12 @@ function formatSilence(minutes: number): string {
 }
 
 function sourceLabel(ticket: InboxTicket): string {
+  if (ticket.source === 'orca') {
+    return ticket.agent ? `Orca · ${ticket.agent}` : 'Orca 会话'
+  }
+  if (ticket.source === 'magpie') {
+    return ticket.agent ? `Magpie · ${ticket.agent}` : 'Magpie 会话'
+  }
   if (ticket.source === 'bot_chat') {
     return ticket.bot ? `Bot · ${ticket.bot}` : 'Bot'
   }
@@ -148,6 +144,8 @@ function sourceLabel(ticket: InboxTicket): string {
 }
 
 function sourceTone(source: TicketSource): Tone {
+  if (source === 'orca') return 'accent'
+  if (source === 'magpie') return 'warning'
   if (source === 'bot_chat') return 'accent'
   if (source === 'worktree') return 'warning'
   return 'neutral'
@@ -176,6 +174,12 @@ function ticketSnippet(ticket: InboxTicket): string {
   return ticket.summary || ticket.last_said || ticket.last_asked || '暂无摘要'
 }
 
+function ticketPreview(ticket: InboxTicket): string {
+  const compact = ticketSnippet(ticket).replace(/\s+/g, ' ').trim()
+  if (compact.length <= PREVIEW_MAX_CHARS) return compact
+  return `${compact.slice(0, PREVIEW_MAX_CHARS)}…`
+}
+
 function setDraft(key: string, value: string): void {
   update(draftsAtom, (prev) => ({ ...prev, [key]: value }))
 }
@@ -198,6 +202,15 @@ async function loadSettings(): Promise<void> {
     set(settingsFormAtom, settingsToForm(res))
   } catch {
     // Keep default form state if settings endpoint is unavailable
+  }
+}
+
+async function loadAgents(): Promise<void> {
+  try {
+    const res = await plugin.request('inbox.listAgents')
+    set(agentsAtom, res.agents || [])
+  } catch {
+    set(agentsAtom, [])
   }
 }
 
@@ -252,37 +265,6 @@ async function saveSettings(): Promise<void> {
     })
   } finally {
     set(savingSettingsAtom, false)
-  }
-}
-
-async function testMcpConnection(): Promise<void> {
-  const settings = formToSettings(read(settingsFormAtom))
-  const config: McpSourceConfig = settings.mcp
-  if (config.transport === 'stdio' && !config.commandLine) {
-    set(mcpTestResultAtom, { tone: 'warning', text: '请先填写启动命令', tools: [] })
-    return
-  }
-  if (config.transport === 'http' && !config.url) {
-    set(mcpTestResultAtom, { tone: 'warning', text: '请先填写服务地址 (URL)', tools: [] })
-    return
-  }
-  set(testingMcpAtom, true)
-  set(mcpTestResultAtom, null)
-  try {
-    const res = await plugin.request('inbox.testMcp', config)
-    set(mcpTestResultAtom, {
-      tone: res.ok ? 'success' : 'danger',
-      text: res.message,
-      tools: res.tools
-    })
-  } catch (err) {
-    set(mcpTestResultAtom, {
-      tone: 'danger',
-      text: `测试连接失败：${err instanceof Error ? err.message : String(err)}`,
-      tools: []
-    })
-  } finally {
-    set(testingMcpAtom, false)
   }
 }
 
@@ -353,18 +335,39 @@ async function updateStatus(key: string, status: TicketStatus): Promise<void> {
   }
 }
 
+async function deleteTicket(key: string): Promise<void> {
+  set(busyKeyAtom, key)
+  try {
+    const res = await plugin.request('inbox.deleteTicket', { key })
+    if (res.ok) {
+      set(noticeAtom, { tone: 'success', text: res.message || '工单已删除' })
+      await refresh()
+    } else {
+      set(noticeAtom, { tone: 'danger', text: res.message || '删除工单失败' })
+    }
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'danger',
+      text: `删除工单失败：${err instanceof Error ? err.message : String(err)}`
+    })
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('inbox.changed', () => {
       void refresh()
     })
   )
-  void Promise.all([refresh(), loadSettings()])
+  void Promise.all([refresh(), loadSettings(), loadAgents()])
 }
 
 export default function Panel() {
   const tickets = read(ticketsAtom)
   const bots = read(botsAtom)
+  const agents = read(agentsAtom)
   const activeTab = read(activeTabAtom)
   const loading = read(loadingAtom)
   const scanning = read(scanningAtom)
@@ -377,12 +380,19 @@ export default function Panel() {
   const settingsOpen = read(settingsOpenAtom)
   const settingsForm = read(settingsFormAtom)
   const savingSettings = read(savingSettingsAtom)
-  const testingMcp = read(testingMcpAtom)
-  const mcpTestResult = read(mcpTestResultAtom)
 
-  const showMcpConfig = settingsForm.sourceMode === 'mcp' || settingsForm.sourceMode === 'both'
   const pendingTickets = tickets.filter((t) => t.status === 'pending')
   const archivedTickets = tickets.filter((t) => t.status !== 'pending')
+
+  const agentOptions = [
+    { value: '__default__', label: '跟随 Orca 默认 Agent' },
+    ...agents
+      .filter((a) => a.supported)
+      .map((a) => ({ value: a.id, label: a.default ? `${a.name}（Orca 默认）` : a.name }))
+  ]
+  if (settingsForm.patrolAgent && !agentOptions.some((o) => o.value === settingsForm.patrolAgent)) {
+    agentOptions.push({ value: settingsForm.patrolAgent, label: settingsForm.patrolAgent })
+  }
 
   if (settingsOpen) {
     return (
@@ -403,19 +413,14 @@ export default function Panel() {
         <Card>
           <Stack gap="sm">
             <Select
-              label="数据源模式"
-              value={settingsForm.sourceMode}
-              options={[
-                { value: 'orca_native', label: 'Orca 原生' },
-                { value: 'mcp', label: '自定义 MCP' },
-                { value: 'both', label: 'Orca + MCP 合并' }
-              ]}
-              onChange={(val) => {
-                const mode: DataSourceMode =
-                  val === 'mcp' || val === 'both' ? val : 'orca_native'
-                patchSettingsForm({ sourceMode: mode })
-              }}
+              label="巡检用的 Agent"
+              value={settingsForm.patrolAgent || '__default__'}
+              options={agentOptions}
+              onChange={(val) => patchSettingsForm({ patrolAgent: val === '__default__' ? '' : val })}
             />
+            <Text muted size="xs">
+              巡检时由这个 Agent 判断哪些会话需要处理
+            </Text>
 
             <Field
               label="待办延时（分钟）"
@@ -443,6 +448,32 @@ export default function Panel() {
               />
             </Field>
 
+            <Field
+              label="每次巡检最多送多少条会话给 Agent"
+              description="超过这个数量的会话本轮不送，留给下一轮"
+            >
+              <Input
+                label="每次巡检最多送多少条会话给 Agent"
+                labelHidden
+                value={settingsForm.sampleLimit}
+                placeholder="50"
+                onChange={(val) => patchSettingsForm({ sampleLimit: val })}
+              />
+            </Field>
+
+            <Field
+              label="Agent 响应超时（秒）"
+              description="超过这个时间没回结果就算本轮失败，不计入已处理"
+            >
+              <Input
+                label="Agent 响应超时（秒）"
+                labelHidden
+                value={settingsForm.patrolTimeoutSeconds}
+                placeholder="180"
+                onChange={(val) => patchSettingsForm({ patrolTimeoutSeconds: val })}
+              />
+            </Field>
+
             <Input
               label="忽略包含这些词的会话（中英文逗号分隔）"
               value={settingsForm.excludeKeywords}
@@ -450,73 +481,12 @@ export default function Panel() {
               onChange={(val) => patchSettingsForm({ excludeKeywords: val })}
             />
 
-            {showMcpConfig ? (
-              <Stack gap="xs">
-                <Separator />
-                <Text weight="semibold" size="xs">
-                  MCP 服务配置
-                </Text>
-
-                <Select
-                  label="连接方式"
-                  value={settingsForm.mcpTransport}
-                  options={[
-                    { value: 'stdio', label: '本地命令 (stdio)' },
-                    { value: 'http', label: '远程地址 (http)' }
-                  ]}
-                  onChange={(val) => {
-                    const next: McpTransport = val === 'http' ? 'http' : 'stdio'
-                    patchSettingsForm({ mcpTransport: next })
-                  }}
-                />
-
-                {settingsForm.mcpTransport === 'stdio' ? (
-                  <Input
-                    label="启动命令（一行完整命令）"
-                    value={settingsForm.mcpCommandLine}
-                    placeholder="/path/to/mcp-server --stdio 或粘贴 JSON 配置"
-                    onChange={(val) => patchSettingsForm({ mcpCommandLine: val })}
-                  />
-                ) : (
-                  <Stack gap="xs">
-                    <Input
-                      label="服务地址 (URL)"
-                      value={settingsForm.mcpUrl}
-                      placeholder="http://127.0.0.1:3000/mcp"
-                      onChange={(val) => patchSettingsForm({ mcpUrl: val })}
-                    />
-                    <Input
-                      label="Bearer Token / Header（可选）"
-                      value={settingsForm.mcpHeaders}
-                      placeholder="留空则不发送鉴权头"
-                      onChange={(val) => patchSettingsForm({ mcpHeaders: val })}
-                    />
-                  </Stack>
-                )}
-
-                <Row gap="xs" align="center">
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    icon="plug"
-                    disabled={testingMcp}
-                    onPress={testMcpConnection}
-                  >
-                    {testingMcp ? '测试中...' : '测试连接'}
-                  </Button>
-                </Row>
-
-                {mcpTestResult ? (
-                  <Callout tone={mcpTestResult.tone} title={mcpTestResult.text}>
-                    {mcpTestResult.tools.length > 0 ? (
-                      <Text size="xs" muted>
-                        {`可用工具：${mcpTestResult.tools.join(', ')}`}
-                      </Text>
-                    ) : null}
-                  </Callout>
-                ) : null}
-              </Stack>
-            ) : null}
+            <Input
+              label="magpie 可执行文件（可选）"
+              value={settingsForm.magpieBin}
+              placeholder="留空则从 PATH 里找 magpie"
+              onChange={(val) => patchSettingsForm({ magpieBin: val })}
+            />
 
             <Row gap="xs">
               <Button
@@ -596,7 +566,7 @@ export default function Panel() {
             <EmptyState
               icon="check"
               title="暂无待处理工单"
-              description="所有 Bot 与工作区会话均已处理，可点击「巡检」或「刷新」检查新动态。"
+              description="所有会话都已处理，可点击「巡检」或「刷新」检查新动态。"
             />
           ) : (
             <Stack gap="sm">
@@ -635,9 +605,18 @@ export default function Panel() {
                         {ticket.title}
                       </Text>
 
-                      <Text muted size="xs">
-                        {ticketSnippet(ticket)}
-                      </Text>
+                      <Row gap="xs" align="start">
+                        <Text muted size="xs">
+                          {ticketPreview(ticket)}
+                        </Text>
+                        <IconButton
+                          size="xs"
+                          variant="ghost"
+                          icon="info"
+                          label="查看全文"
+                          tooltip={ticketSnippet(ticket)}
+                        />
+                      </Row>
 
                       {ticket.files.length > 0 ? (
                         <Row gap="xs" wrap>
@@ -707,6 +686,16 @@ export default function Panel() {
                             >
                               暂缓
                             </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              tone="danger"
+                              icon="delete"
+                              disabled={isBusy}
+                              onPress={() => deleteTicket(ticket.key)}
+                            >
+                              删除
+                            </Button>
                           </Row>
                         </Stack>
                       </Collapsible>
@@ -754,7 +743,7 @@ export default function Panel() {
                         </Text>
                       ) : (
                         <Text muted size="xs">
-                          {ticketSnippet(ticket)}
+                          {ticketPreview(ticket)}
                         </Text>
                       )}
 
@@ -784,6 +773,16 @@ export default function Panel() {
                           onPress={() => updateStatus(ticket.key, 'pending')}
                         >
                           恢复待办
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          tone="danger"
+                          icon="delete"
+                          disabled={isBusy}
+                          onPress={() => deleteTicket(ticket.key)}
+                        >
+                          删除
                         </Button>
                       </Row>
                     </Stack>
